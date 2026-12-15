@@ -1,0 +1,33 @@
+# Credentials and secrets — never commit these
+.env*
+*.key
+*.pem
+keypairs/
+**/keypairs/
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node
+node_modules/
+
+# Local harness / check output (never hand-edit harness output; keep it out of git)
+runs/
+checks/
+band-work/
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
