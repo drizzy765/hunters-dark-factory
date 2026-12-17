@@ -29,10 +29,10 @@ competes with the harness for local CPU or memory.
 
 | Seat | Harness | Model | Provider | Owns | Avg tokens / stage | Avg wall-clock / stage |
 |---|---|---|---|---|---|---|
-| `lead` | OpenCode | deepseek-reasoner | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | TBD after real run | TBD after real run |
-| `builder` | OpenCode | deepseek-chat | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | TBD after real run | TBD after real run |
-| `verifier` | OpenCode | `<groq model id>` | Groq API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | TBD after real run | TBD after real run |
-| `scout` | OpenCode | deepseek-reasoner | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | TBD after real run | TBD after real run |
+| `lead` | OpenCode | deepseek-v4-pro | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | TBD after real run | TBD after real run |
+| `builder` | OpenCode | deepseek-flash | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | TBD after real run | TBD after real run |
+| `verifier` | OpenCode | deepseek-v4-pro | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | TBD after real run | TBD after real run |
+| `scout` | OpenCode | deepseek-v4-pro | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | TBD after real run | TBD after real run |
 
 Design rules behind the roster:
 
@@ -41,16 +41,18 @@ Design rules behind the roster:
 - **Four seats, one coordinator.** Ownership is split by surface; the lead coordinates and
   does not implement, and the verifier never edits the implementation. No single seat
   carries the work.
-- **Verifier on a different provider and model family from the builder.** DeepSeek seats
-  share a lineage; the Groq-served verifier decorrelates blind spots.
+- **Verifier independent of the builder.** The verifier re-runs every command itself from a
+  clean checkout and never edits the implementation. It first ran on a Groq-hosted model, but
+  the account's Groq on-demand tier caps requests at 8,000 tokens per minute, below the
+  seat's own prompt size, so the verifier moved to `deepseek-v4-pro`, which the guide allows.
 - **`usage.json` and the OpenCode seats.** `harness usage` reads only Claude Code and Codex
   session logs. All four seats run OpenCode, so none of them appears in `usage.json`; the
   guide permits this provided each seat's model, token count, time and spend are reported
-  in `FACTORY.md` (§8). The verifier's exact Groq model id replaces the blueprint placeholder
-  `<groq model id>` in `mandates/verifier.md` before the submitted run.
+  in `FACTORY.md` (§8). Each mandate names the exact model the seat runs, and the seat's
+  provider is recorded on the `Provider:` line.
 
-Per-seat mandates live in `mandates/<seat>.md`, start with `Harness:` and `Model:` lines,
-and contain no track vocabulary.
+Per-seat mandates live in `mandates/<seat>.md`, start with `Harness:`, `Model:` and
+`Provider:` lines, and contain no track vocabulary.
 
 ## 3. The requirement ledger
 
@@ -218,10 +220,20 @@ invented.
 
 | Seat | Model | Provider | Input tokens | Output tokens | Cost (USD) | Wall-clock (minutes) |
 |---|---|---|---|---|---|---|
-| `lead` | deepseek-reasoner | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `builder` | deepseek-chat | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `verifier` | `<groq model id>` | Groq API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `scout` | deepseek-reasoner | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `lead` | deepseek-v4-pro | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `builder` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `verifier` | deepseek-v4-pro | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `scout` | deepseek-v4-pro | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+
+Per-model totals across all seats and stages (all seats run on OpenCode, so `harness usage`
+does not read their session logs; these come from the providers' usage records and room-log
+timestamps):
+
+| Model | Provider | Seats | Input tokens | Output tokens | Cost (USD) | Wall-clock (minutes) |
+|---|---|---|---|---|---|---|
+| deepseek-flash | DeepSeek API | `builder` | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| deepseek-v4-pro | DeepSeek API | `lead`, `verifier`, `scout` | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| **Total** | | | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
 
 | Stage | Wall-clock (minutes) | Tokens (all seats) | Spend (USD) | Notes |
 |---|---|---|---|---|
@@ -232,12 +244,13 @@ invented.
 
 How these will be measured:
 
-- **DeepSeek / Groq seats not in `usage.json`:** `harness usage` reads only Claude Code and
-  Codex session logs, and every seat runs OpenCode. Per-seat tokens and spend are taken from
-  the provider usage records (DeepSeek API usage for `lead`, `builder`, `scout`; Groq API
-  usage for `verifier`), and wall-clock from the first-to-last seat message timestamps in
-  the room log per stage. These figures are reported here because the guide requires the
-  report, even though the seats do not appear in `usage.json`. Confirmation of what
+- **DeepSeek seats not in `usage.json`:** `harness usage` reads only Claude Code and
+  Codex session logs, and every seat runs OpenCode. Per-seat and per-model tokens, time and
+  spend are taken from the provider usage records (DeepSeek API usage for `lead`, `builder`,
+  `verifier` and `scout`), and wall-clock from the first-to-last seat
+  message timestamps in the room log per stage. These figures are reported here because
+  the guide requires the report, even though the seats do not appear in `usage.json`.
+  Confirmation of what
   `usage.json` actually contains after the run: TBD after real run.
 - **Delivery time (tie-break):** first-to-last seat text message in the room; total
   wall-clock TBD after real run.
@@ -295,8 +308,8 @@ Setup before the clock starts:
 2. Band Desktop: create a fresh room with four seats whose display names are exactly
    `lead`, `builder`, `verifier`, `scout` (mandate filenames are matched by lowercase
    alphanumeric slug). Give each seat its own identity, model and provider key in its own
-   settings. Replace `<groq model id>` in `mandates/verifier.md` with the verifier's exact
-   Groq model id. Confirm direct `@handle` messages reach each seat and each replies.
+   settings, matching the `Harness:`, `Model:` and `Provider:` lines in its mandate file.
+   Confirm direct `@handle` messages reach each seat and each replies.
 3. Fresh result repository at an absolute WSL path (e.g. `/home/<user>/band-work/result`),
    `git init -b main`, per-seat git name/email, and confirm each seat's working directory is
    that absolute path. Commit only the factory skeleton; leave `stage-N/` code to the band.

@@ -61,8 +61,9 @@ scanner applies the harness's credential regexes to every text file in the repos
 ### 2. Prepare the submitted run
 
 Follow `SUBMISSION_CHECKLIST.md`. In short: create a fresh BAND room with four seats named
-`lead`, `builder`, `verifier` and `scout` (matching the mandate filenames) and set the
-verifier's exact Groq model id in `mandates/verifier.md`; start with empty agent memory;
+`lead`, `builder`, `verifier` and `scout` (matching the mandate filenames), and confirm every
+mandate's `Harness:`, `Model:` and `Provider:` lines match the seats you configure; start
+with empty agent memory;
 create a fresh result repository at an absolute WSL path; dispatch each stage spec in order
 with zero other human input; and never touch the room with steering, approvals or reruns.
 
@@ -90,8 +91,7 @@ python3 tools/sparring.py --candidate-url <candidate> --baseline-url <baseline> 
 1. Download the full BAND session unchanged as `room.json` at the repository root.
 2. From the kickoff checkout, export usage:
    `python -m harness usage <WORKSPACE> --out <RESULT_REPO>/usage.json`.
-   `harness usage` reads only Claude Code and Codex logs; the four OpenCode seats (DeepSeek
-   and Groq) will not appear in `usage.json`, so their model, tokens, time and spend must
+   `harness usage` reads only Claude Code and Codex logs; the four OpenCode seats (DeepSeek) will not appear in `usage.json`, so their model, tokens, time and spend must
    be filled into `FACTORY.md` from the providers' usage records.
 3. Replace every **TBD after real run** in `FACTORY.md` with measured figures and real
    evidence from the submitted run.

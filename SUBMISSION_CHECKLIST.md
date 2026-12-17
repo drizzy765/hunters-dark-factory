@@ -18,8 +18,9 @@ yourself.
       `python3 tools/mandate_check.py --challenge-root /path/to/starfield-buildathon-2026 --track exposure`
 - [ ] Run the credential scan and confirm exit 0:
       `python3 tools/credential_scan.py`
-- [ ] Replace the placeholder in `mandates/verifier.md`: `Model: <groq model id>` → the
-      exact Groq-hosted model id the verifier seat will actually run.
+- [ ] Confirm `mandates/verifier.md` names the exact model id the verifier
+      seat actually runs (currently `deepseek-v4-pro`, DeepSeek API), and that every mandate's
+      `Harness:`, `Model:` and `Provider:` lines match the configured seats.
 - [ ] Confirm `stage-1/` … `stage-4/` contain only `.gitkeep` (no service code authored
       outside the BAND room).
 - [ ] Confirm no `.env`, key, token, keypair or credential file is anywhere in the tree
@@ -33,8 +34,8 @@ yourself.
 - [ ] Create **four seats** with display names exactly `lead`, `builder`, `verifier`,
       `scout` (lowercase slugs match `mandates/<seat>.md`; three or more required).
 - [ ] Each seat has its own identity, harness (`OpenCode`), exact model, and provider key
-      entered in that seat's own settings, matching the `Harness:` and `Model:` lines in
-      `mandates/<seat>.md`.
+      entered in that seat's own settings, matching the `Harness:`, `Model:` and
+      `Provider:` lines in `mandates/<seat>.md`.
 - [ ] Seat standing instructions are the generic mandate text only; no track detail in any
       seat profile, skill or global file.
 - [ ] Add every configured seat to the room before the first handoff; confirm a direct
@@ -125,13 +126,13 @@ yourself.
       a seat's with `--exclude <session-id>` and rerun.
 - [ ] Commit `usage.json`.
 - [ ] Remember: `harness usage` reads only Claude Code and Codex logs. The four OpenCode
-      seats (DeepSeek and Groq) will not appear — record their model, tokens, time and
+      seats (DeepSeek) will not appear — record their model, tokens, time and
       spend in `FACTORY.md` §8 from the provider usage records.
 
 ### 8. Fill in the factory document with measured results
 
 - [ ] Replace every `TBD after real run` in `FACTORY.md` with measured values from the
-      submitted run: per-seat tokens/cost/wall-clock (including DeepSeek/Groq seats not in
+      submitted run: per-seat tokens/cost/wall-clock (including DeepSeek seats not in
       `usage.json`), per-stage cost/time, the worked example, the real rejection and its
       fix, known-weakness evidence, fitness scores and the `usage.json` confirmation.
 - [ ] Do not invent, estimate or round up any figure; if something was not measured, say so.
