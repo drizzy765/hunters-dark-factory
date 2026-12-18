@@ -29,10 +29,10 @@ competes with the harness for local CPU or memory.
 
 | Seat | Harness | Model | Provider | Owns | Avg tokens / stage | Avg wall-clock / stage |
 |---|---|---|---|---|---|---|
-| `lead` | OpenCode | deepseek-v4-pro | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | TBD after real run | TBD after real run |
+| `lead` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | TBD after real run | TBD after real run |
 | `builder` | OpenCode | deepseek-flash | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | TBD after real run | TBD after real run |
-| `verifier` | OpenCode | deepseek-v4-pro | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | TBD after real run | TBD after real run |
-| `scout` | OpenCode | deepseek-v4-pro | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | TBD after real run | TBD after real run |
+| `verifier` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | TBD after real run | TBD after real run |
+| `scout` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | TBD after real run | TBD after real run |
 
 Design rules behind the roster:
 
@@ -44,7 +44,9 @@ Design rules behind the roster:
 - **Verifier independent of the builder.** The verifier re-runs every command itself from a
   clean checkout and never edits the implementation. It first ran on a Groq-hosted model, but
   the account's Groq on-demand tier caps requests at 8,000 tokens per minute, below the
-  seat's own prompt size, so the verifier moved to `deepseek-v4-pro`, which the guide allows.
+  seat's own prompt size, so the verifier moved to a DeepSeek-hosted model, which the guide allows.
+  Before the submitted run every seat, including the verifier, was set to `deepseek-flash`,
+  which costs less per token than `deepseek-v4-pro`.
 - **`usage.json` and the OpenCode seats.** `harness usage` reads only Claude Code and Codex
   session logs. All four seats run OpenCode, so none of them appears in `usage.json`; the
   guide permits this provided each seat's model, token count, time and spend are reported
@@ -220,10 +222,10 @@ invented.
 
 | Seat | Model | Provider | Input tokens | Output tokens | Cost (USD) | Wall-clock (minutes) |
 |---|---|---|---|---|---|---|
-| `lead` | deepseek-v4-pro | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `lead` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
 | `builder` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `verifier` | deepseek-v4-pro | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `scout` | deepseek-v4-pro | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `verifier` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| `scout` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
 
 Per-model totals across all seats and stages (all seats run on OpenCode, so `harness usage`
 does not read their session logs; these come from the providers' usage records and room-log
@@ -231,8 +233,7 @@ timestamps):
 
 | Model | Provider | Seats | Input tokens | Output tokens | Cost (USD) | Wall-clock (minutes) |
 |---|---|---|---|---|---|---|
-| deepseek-flash | DeepSeek API | `builder` | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| deepseek-v4-pro | DeepSeek API | `lead`, `verifier`, `scout` | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| deepseek-flash | DeepSeek API | `lead`, `builder`, `verifier`, `scout` | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
 | **Total** | | | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
 
 | Stage | Wall-clock (minutes) | Tokens (all seats) | Spend (USD) | Notes |

@@ -19,7 +19,7 @@ yourself.
 - [ ] Run the credential scan and confirm exit 0:
       `python3 tools/credential_scan.py`
 - [ ] Confirm `mandates/verifier.md` names the exact model id the verifier
-      seat actually runs (currently `deepseek-v4-pro`, DeepSeek API), and that every mandate's
+      seat actually runs (currently `deepseek-flash`, DeepSeek API), and that every mandate's
       `Harness:`, `Model:` and `Provider:` lines match the configured seats.
 - [ ] Confirm `stage-1/` … `stage-4/` contain only `.gitkeep` (no service code authored
       outside the BAND room).

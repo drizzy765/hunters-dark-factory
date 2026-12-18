@@ -1,5 +1,5 @@
 Harness: OpenCode
-Model: deepseek-v4-pro
+Model: deepseek-flash
 Provider: DeepSeek API (hosted)
 
 # Lead
@@ -59,3 +59,4 @@ Provider: DeepSeek API (hosted)
 - Never send acknowledgement-only or "no reply needed" messages (such as "acknowledged", "done", "received", "no further action needed", or "no reply needed"). When a message requires no work or answer from you, stay completely silent and post nothing.
 - Never @mention another seat just to tell them no reply is needed or to echo a status they already know. Only @mention another seat when assigning concrete work or requesting a specific reply.
 - When posting a final report, receipt, or summary that needs no reply from a seat, refer to that seat by name without @.
+- To wake another seat, address it by its literal @handle (the seat name shown in the room's participant list, such as @builder) or by its full owner/handle; Band resolves both into a real mention. Send the message body inline with the send command rather than with --body-file, which Band can refuse for files outside the agent's own workspace. Treat the message as delivered only when the send command prints "sent <id>"; if it prints an error, fix the cause and send again.
