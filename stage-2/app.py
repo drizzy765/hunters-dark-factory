@@ -400,6 +400,7 @@ class Service:
         self.conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA wal_autocheckpoint=0")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
