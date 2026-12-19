@@ -2,6 +2,7 @@
 import base64
 import bisect
 import functools
+import gc
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 DB_PATH = os.environ.get("EXPOSURE_DB", "/app/data/exposure.sqlite3")
 EXPORT_FORMAT = "exposure.stage1.v1"
+EXPORT_FORMAT_V3 = "exposure.stage1.v3"
 PORT = int(os.environ.get("PORT", "8080"))
 
 VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
@@ -51,6 +53,10 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def hash_body(text):
+    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).hexdigest()
+
+
 def fix_by_days(severity):
     for floor, days in BANDS:
         if severity >= floor:
@@ -72,12 +78,14 @@ def validate_version(value):
     return parse_version(value)
 
 
+@functools.lru_cache(maxsize=65536)
 def validate_package(value):
     if not isinstance(value, str) or not PACKAGE_RE.fullmatch(value):
         raise ValidationError("invalid package")
     return value
 
 
+@functools.lru_cache(maxsize=65536)
 def validate_id(value):
     if not isinstance(value, str) or not ID_RE.fullmatch(value):
         raise ValidationError("invalid id")
@@ -164,8 +172,11 @@ def parse_ranges_parsed(ranges):
 def require_exact(obj, fields):
     if not isinstance(obj, dict):
         raise ValidationError("body must be an object")
-    if set(obj.keys()) != set(fields):
+    if len(obj) != len(fields):
         raise ValidationError("invalid fields")
+    for field in fields:
+        if field not in obj:
+            raise ValidationError("invalid fields")
 
 
 def parse_json_object(raw):
@@ -272,46 +283,102 @@ class Service:
     def _load_caches(self):
         c = self.conn
         row = c.execute("SELECT value FROM meta WHERE key='highest_day'").fetchone()
-        self.highest_day = int(row[0]) if row else 0
-        self.dep_info = {}
-        self.dep_pkgs = {}
-        self.dep_last_scan = {}
-        self.team_of_dep = {}
+        highest = int(row[0]) if row else 0
+        teams = [r[0] for r in c.execute("SELECT team_id FROM teams")]
+        tokens = [(t, ca, ac) for t, ca, ac in
+                  c.execute("SELECT token, caller, active FROM tokens")]
+        deps = []
+        dep_map = {}
         for did, tid, crit, wins, last_scan in c.execute(
                 "SELECT deployment_id, team_id, criticality, windows, last_scan_day FROM deployments"):
-            wlist = json.loads(wins)
-            mask = 0
-            for w in wlist:
-                mask |= 1 << w
-            self.dep_info[did] = [crit, mask, wlist]
-            self.dep_pkgs[did] = {}
-            self.dep_last_scan[did] = last_scan
-            self.team_of_dep[did] = tid
+            dep_map[did] = len(deps)
+            deps.append([did, tid, crit, json.loads(wins), last_scan, []])
         for did, pkg, ver in c.execute(
                 "SELECT deployment_id, package, version FROM deployment_packages"):
-            if did in self.dep_pkgs:
-                self.dep_pkgs[did][pkg] = ver
-        self.open_exp = {}
-        self.dep_pairs = {}
-        self.exp_by_team = {}
-        self.exp_by_dep = {}
-        rows_tmp = []
-        for did, aid, pkg, ver, opened, fix_by in c.execute(
-                "SELECT deployment_id, advisory_id, package, version, opened_day, fix_by "
-                "FROM exposures WHERE open=1"):
-            self.open_exp[(did, aid)] = [pkg, ver, opened, fix_by]
-            self.dep_pairs.setdefault(did, {}).setdefault(pkg, {})[aid] = fix_by
-            rows_tmp.append((did, aid, pkg, ver, opened, fix_by, self.team_of_dep[did]))
-        rows_tmp.sort(key=lambda r: (r[0], r[1]))
-        self.exp_global = rows_tmp
-        for row in rows_tmp:
-            self.exp_by_team.setdefault(row[6], []).append(row)
-            self.exp_by_dep.setdefault(row[0], []).append(row)
+            if did in dep_map:
+                deps[dep_map[did]][5].append((did, pkg, ver))
+        deps = [tuple(d) for d in deps]
+        releases = [(p, v, d) for p, v, d in
+                    c.execute("SELECT package, version, day FROM releases ORDER BY rowid")]
+        advisories = []
+        for aid, pkg, ranges_json, sev, like, pub, exp in c.execute(
+                "SELECT advisory_id, package, ranges, severity, likelihood, published_day, exploited_day FROM advisories ORDER BY rowid"):
+            advisories.append((aid, pkg, json.loads(ranges_json), sev, like, pub, exp))
+        scans = []
+        for sid, did, day, pkgs_json in c.execute(
+                "SELECT id, deployment_id, day, packages FROM scans ORDER BY id"):
+            pkgs = json.loads(pkgs_json)
+            if pkgs and isinstance(pkgs[0], dict):
+                pkgs = [[x["package"], x["version"]] for x in pkgs]
+            scans.append((did, day, pkgs))
+        changes = []
+        for did, day, crit, wins in c.execute(
+                "SELECT deployment_id, day, criticality, windows FROM changes ORDER BY id"):
+            changes.append((did, day, crit, None if wins is None else json.loads(wins)))
+        exps = []
+        exp_ids = []
+        for eid, did, aid, pkg, ver, opened, fix, is_open in c.execute(
+                "SELECT id, deployment_id, advisory_id, package, version, opened_day, fix_by, open FROM exposures ORDER BY id"):
+            exps.append((did, aid, pkg, ver, opened, fix, is_open))
+            exp_ids.append(eid)
+        plans = []
+        for day, slots, ups_json in c.execute("SELECT day, slots, upgrades FROM plans ORDER BY day"):
+            ups = json.loads(ups_json)
+            if ups and isinstance(ups[0], dict):
+                ups = [[u["deployment_id"], u["package"], u["version"]] for u in ups]
+            plans.append((day, slots, ups))
+        idems = []
+        for caller, key, path, bz, status, rz in c.execute(
+                "SELECT caller, key, path, body_z, status, response_z FROM idempotency ORDER BY rowid"):
+            if not bz.startswith("h:"):
+                body = zlib.decompress(base64.b64decode(bz.encode("ascii"))).decode("utf-8")
+                bz = "h:" + hash_body(body)
+            idems.append((caller, key, path, bz, status, rz))
+        state = {
+            "highest_day": highest,
+            "teams": teams,
+            "tokens": tokens,
+            "deployments": deps,
+            "releases": releases,
+            "advisories": advisories,
+            "scans": scans,
+            "changes": changes,
+            "exposures": exps,
+            "plans": plans,
+            "idempotency": idems,
+            "_exposure_ids": exp_ids,
+        }
+        self._apply_state(state)
+
+    def _apply_state(self, state):
+        self.highest_day = state["highest_day"]
+        self.teams = set(state["teams"])
+        self.tokens_state = {}
+        self.tokens_cache = {}
+        self.tokens_all = set()
+        for tok, caller, active in state["tokens"]:
+            self.tokens_state[tok] = [caller, active]
+            self.tokens_all.add(tok)
+            if active:
+                self.tokens_cache[tok] = caller
+        self.release_list = []
+        self.release_index = {}
+        self.release_cache = {}
+        self.release_versions = {}
+        for idx, (pkg, ver, day) in enumerate(state["releases"]):
+            self.release_index[(pkg, ver)] = idx
+            self.release_list.append((pkg, ver, day))
+            bisect.insort(self.release_cache.setdefault(pkg, []), (parse_version(ver), ver))
+            self.release_versions.setdefault(pkg, set()).add(ver)
         self.adv_by_id = {}
         self.pkg_advs = {}
-        for aid, pkg, ranges_json, sev, like, pub, exp in c.execute(
-                "SELECT advisory_id, package, ranges, severity, likelihood, published_day, exploited_day FROM advisories"):
-            ranges = json.loads(ranges_json)
+        self.adv_order = []
+        self.adv_index = {}
+        self.adv_rows = {}
+        for idx, (aid, pkg, ranges, sev, like, pub, exp) in enumerate(state["advisories"]):
+            self.adv_order.append(aid)
+            self.adv_index[aid] = idx
+            self.adv_rows[aid] = [aid, pkg, ranges, sev, like, pub, exp]
             lst = self.pkg_advs.setdefault(pkg, [])
             self.adv_by_id[aid] = {
                 "id": aid, "package": pkg, "ranges": ranges,
@@ -319,19 +386,71 @@ class Service:
                 "severity": sev, "likelihood": like, "published_day": pub,
                 "exploited_day": exp, "idx": len(lst)}
             lst.append(aid)
-        self.release_cache = {}
-        for pkg, ver in c.execute("SELECT package, version FROM releases"):
-            bisect.insort(self.release_cache.setdefault(pkg, []), (parse_version(ver), ver))
+        self.dep_order = sorted(d[0] for d in state["deployments"])
+        self.dep_index = {did: i for i, did in enumerate(self.dep_order)}
+        self.dep_info = {}
+        self.dep_pkgs = {}
+        self.dep_last_scan = {}
+        self.team_of_dep = {}
+        self.pkg_running = {}
+        for did, tid, crit, wlist, last_scan, pkgs in state["deployments"]:
+            mask = 0
+            for w in wlist:
+                mask |= 1 << w
+            self.dep_info[did] = [crit, mask, list(wlist)]
+            self.dep_last_scan[did] = last_scan
+            self.team_of_dep[did] = tid
+            pmap = {}
+            for _pdid, pname, ver in pkgs:
+                pmap[pname] = ver
+                self.pkg_running.setdefault(pname, {})[did] = ver
+            self.dep_pkgs[did] = pmap
+        self.scan_rows = []
+        rel_index = self.release_index
+        dep_index = self.dep_index
+        for did, day, pkgs in state["scans"]:
+            ridxs = [rel_index[(p, v)] for p, v in pkgs]
+            self.scan_rows.append([dep_index[did], day, ridxs])
+        self.change_rows = []
+        for did, day, crit, wins in state["changes"]:
+            self.change_rows.append([dep_index[did], day, crit, wins])
+        self.exp_rows = {}
+        self.dep_open = {}
+        self.dep_pairs = {}
+        self.exp_by_team = {}
+        self.exp_by_dep = {}
+        rows_tmp = []
+        exp_ids = state.get("_exposure_ids")
+        adv_index = self.adv_index
+        for i, (did, aid, pkg, ver, opened, fix, is_open) in enumerate(state["exposures"]):
+            eid = exp_ids[i] if exp_ids is not None else i + 1
+            di = dep_index[did]
+            ai = adv_index[aid]
+            ri = rel_index[(pkg, ver)]
+            self.exp_rows[eid] = [di, ai, ri, opened, fix, 1 if is_open else 0]
+            if is_open:
+                self.dep_open.setdefault(did, {})[aid] = [eid, pkg, ver, opened, fix]
+                self.dep_pairs.setdefault(did, {}).setdefault(pkg, {})[aid] = fix
+                rows_tmp.append((did, aid, pkg, ver, opened, fix, self.team_of_dep[did]))
+        rows_tmp.sort(key=lambda r: (r[0], r[1]))
+        self.exp_global = rows_tmp
+        for row in rows_tmp:
+            self.exp_by_team.setdefault(row[6], []).append(row)
+            self.exp_by_dep.setdefault(row[0], []).append(row)
+        self.plan_days = set()
+        self.plan_rows = []
+        for day, slots, ups in state["plans"]:
+            self.plan_days.add(day)
+            uidx = [[dep_index[did], rel_index[(p, v)]] for did, p, v in ups]
+            self.plan_rows.append([day, slots, uidx])
+        self.idem_rows = {}
+        for caller, key, path, bz, status, rz in state["idempotency"]:
+            bh = bz[2:] if bz.startswith("h:") else bz
+            self.idem_rows[(caller, key)] = [caller, key, path, bh, status, rz]
         self.mask_cache = {}
         self.pkg_plan_cache = {}
-        self.tokens_cache = {}
-        for tok, caller, active in c.execute("SELECT token, caller, active FROM tokens"):
-            if active:
-                self.tokens_cache[tok] = caller
         self.summary_cache = None
         self.export_cache = None
-        for pkg in list(self.pkg_advs):
-            self._warm_pkg(pkg)
 
     def _row_add(self, row):
         bisect.insort(self.exp_global, row)
@@ -356,8 +475,9 @@ class Service:
 
     def set_highest_day(self, day):
         self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('highest_day', ?)", (str(day),))
+        if day != self.highest_day:
+            self.summary_cache = None
         self.highest_day = day
-        self.summary_cache = None
 
     def authenticate(self, header):
         if not isinstance(header, str):
@@ -587,60 +707,65 @@ class Service:
     def do_export(self):
         if self.export_cache is not None:
             return 200, self.export_cache
-        parts = []
-        parts.append('"highest_day":' + str(self.get_highest_day()))
-        parts.append('"teams":' + self._json_array(
-            "SELECT COALESCE(json_group_array(team_id),'[]') FROM (SELECT team_id FROM teams ORDER BY team_id)"))
-        parts.append('"tokens":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('token',token,'caller',caller,'active',"
-            "json(CASE WHEN active THEN 'true' ELSE 'false' END))),'[]') "
-            "FROM (SELECT token, caller, active FROM tokens ORDER BY token)"))
-        parts.append('"deployments":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object("
-            "'deployment_id',d.deployment_id,'team_id',d.team_id,'criticality',d.criticality,"
-            "'windows',json(d.windows),'last_scan_day',d.last_scan_day,"
-            "'packages',json((SELECT COALESCE(json_group_array(json_object('package',p.package,'version',p.version)),'[]') "
-            "FROM (SELECT package, version FROM deployment_packages WHERE deployment_id=d.deployment_id ORDER BY package) p))"
-            ")),'[]') FROM (SELECT * FROM deployments ORDER BY deployment_id) d"))
-        parts.append('"releases":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('package',package,'version',version,'day',day)),'[]') "
-            "FROM (SELECT package, version, day FROM releases ORDER BY package, version)"))
-        parts.append('"advisories":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('advisory_id',advisory_id,'package',package,"
-            "'ranges',json(ranges),'severity',severity,'likelihood',likelihood,'published_day',published_day,"
-            "'exploited_day',exploited_day)),'[]') FROM (SELECT * FROM advisories ORDER BY advisory_id)"))
-        parts.append('"scans":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('deployment_id',deployment_id,'day',day,"
-            "'packages',json(packages))),'[]') FROM (SELECT * FROM scans ORDER BY id)"))
-        parts.append('"changes":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('deployment_id',deployment_id,'day',day,"
-            "'criticality',criticality,'windows',CASE WHEN windows IS NULL THEN json('null') ELSE json(windows) END)),'[]') "
-            "FROM (SELECT * FROM changes ORDER BY id)"))
-        parts.append('"exposures":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('deployment_id',deployment_id,'advisory_id',advisory_id,"
-            "'package',package,'version',version,'opened_day',opened_day,'fix_by',fix_by,"
-            "'open',json(CASE WHEN open THEN 'true' ELSE 'false' END))),'[]') "
-            "FROM (SELECT * FROM exposures ORDER BY id)"))
-        parts.append('"plans":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('day',day,'slots',slots,'upgrades',json(upgrades))),'[]') "
-            "FROM (SELECT * FROM plans ORDER BY day)"))
-        parts.append('"idempotency":' + self._json_array(
-            "SELECT COALESCE(json_group_array(json_object('caller',caller,'key',key,'path',path,"
-            "'body_z',body_z,'status',status,'response_z',response_z)),'[]') "
-            "FROM (SELECT * FROM idempotency ORDER BY caller, key)"))
-        payload_text = "{" + ",".join(parts) + "}"
-        raw = payload_text.encode("utf-8")
-        checksum = hashlib.sha256(raw).hexdigest()
-        data = base64.b64encode(raw).decode("ascii")
-        text = dumps({"format": EXPORT_FORMAT, "encoding": "base64",
-                      "data": data, "checksum": checksum})
-        self.export_cache = text
-        return 200, text
+        gc_was = gc.isenabled()
+        gc.disable()
+        try:
+            tok_rows = [[tok, c[0], c[1]] for tok, c in sorted(self.tokens_state.items())]
+            dep_rows = []
+            rel_index = self.release_index
+            dep_pkgs = self.dep_pkgs
+            dep_info = self.dep_info
+            team_of_dep = self.team_of_dep
+            dep_last_scan = self.dep_last_scan
+            for did in self.dep_order:
+                info = dep_info[did]
+                pkgs = dep_pkgs.get(did, {})
+                dep_rows.append([did, team_of_dep[did], info[0], info[2],
+                                 dep_last_scan.get(did),
+                                 [rel_index[(p, pkgs[p])] for p in sorted(pkgs)]])
+            payload_text = (
+                '{"highest_day":' + str(self.highest_day) +
+                ',"teams":' + dumps(sorted(self.teams)) +
+                ',"tokens":' + dumps(tok_rows) +
+                ',"deployments":' + dumps(dep_rows) +
+                ',"releases":' + dumps(self.release_list) +
+                ',"advisories":' + dumps([self.adv_rows[aid] for aid in self.adv_order]) +
+                ',"scans":' + dumps(self.scan_rows) +
+                ',"changes":' + dumps(self.change_rows) +
+                ',"exposures":' + dumps(list(self.exp_rows.values())) +
+                ',"plans":' + dumps(self.plan_rows) +
+                ',"idempotency":' + dumps(list(self.idem_rows.values())) + '}')
+            checksum = hashlib.blake2b(payload_text.encode("utf-8"),
+                                       digest_size=16).hexdigest()
+            text = ('{"format":"' + EXPORT_FORMAT_V3 + '","payload":' +
+                    payload_text + ',"checksum":"' + checksum + '"}')
+            self.export_cache = text
+            return 200, text
+        finally:
+            if gc_was:
+                gc.enable()
 
     def validate_export_doc(self, doc):
+        if not isinstance(doc, dict):
+            raise ValidationError("body must be an object")
+        fmt = doc.get("format")
+        if fmt == EXPORT_FORMAT_V3:
+            require_exact(doc, ("format", "payload", "checksum"))
+            payload = doc["payload"]
+            checksum = doc["checksum"]
+            if not isinstance(payload, dict) or not isinstance(checksum, str):
+                raise ValidationError("invalid export document")
+            canonical = dumps(payload)
+            if hashlib.blake2b(canonical.encode("utf-8"),
+                               digest_size=16).hexdigest() != checksum:
+                raise ValidationError("invalid export checksum")
+            return self._validate_export_v3(payload)
         require_exact(doc, ("format", "encoding", "data", "checksum"))
-        if doc["format"] != EXPORT_FORMAT or doc["encoding"] != "base64":
+        if fmt != EXPORT_FORMAT or doc["encoding"] != "base64":
             raise ValidationError("unknown export format")
+        return self._validate_export_v1(doc)
+
+    def _validate_export_v1(self, doc):
         data = doc["data"]
         checksum = doc["checksum"]
         if not isinstance(data, str) or not isinstance(checksum, str):
@@ -791,7 +916,7 @@ class Service:
                 if pname in seen_pkg:
                     raise ValidationError("duplicate scan package")
                 seen_pkg.add(pname)
-                parsed_pkgs.append({"package": pname, "version": p["version"]})
+                parsed_pkgs.append([pname, p["version"]])
             parsed_scans.append((did, day, parsed_pkgs))
         changes = payload["changes"]
         if not isinstance(changes, list):
@@ -861,7 +986,7 @@ class Service:
                     raise ValidationError("unknown upgrade deployment")
                 upkg = validate_package(u["package"])
                 validate_version(u["version"])
-                parsed_ups.append({"deployment_id": udid, "package": upkg, "version": u["version"]})
+                parsed_ups.append([udid, upkg, u["version"]])
             parsed_plans.append((day, slots, parsed_ups))
         idems = payload["idempotency"]
         if not isinstance(idems, list):
@@ -898,7 +1023,210 @@ class Service:
                 raise ValidationError("invalid idempotency record")
             if type(item["status"]) is not int or not (100 <= item["status"] <= 599):
                 raise ValidationError("invalid idempotency status")
-            parsed_idems.append((caller, key, item["path"], body_canon, item["status"], response, bz, rz))
+            parsed_idems.append((caller, key, item["path"], "h:" + hash_body(body_canon), item["status"], rz))
+        return {
+            "highest_day": highest_day,
+            "teams": list(team_set),
+            "tokens": parsed_tokens,
+            "deployments": parsed_deps,
+            "releases": parsed_releases,
+            "advisories": parsed_advisories,
+            "scans": parsed_scans,
+            "changes": parsed_changes,
+            "exposures": parsed_exposures,
+            "plans": parsed_plans,
+            "idempotency": parsed_idems,
+        }
+
+    def _validate_export_v3(self, payload):
+        if not isinstance(payload, dict):
+            raise ValidationError("invalid export payload")
+        require_exact(payload, ("highest_day", "teams", "tokens", "deployments", "releases",
+                                "advisories", "scans", "changes", "exposures", "plans", "idempotency"))
+        try:
+            highest_day = payload["highest_day"]
+            if type(highest_day) is not int or highest_day < 0:
+                raise ValidationError("invalid day")
+            teams = payload["teams"]
+            if not isinstance(teams, list):
+                raise ValidationError("teams must be a list")
+            team_set = set()
+            for t in teams:
+                validate_id(t)
+                if t in team_set:
+                    raise ValidationError("duplicate team")
+                team_set.add(t)
+            tokens = payload["tokens"]
+            if not isinstance(tokens, list):
+                raise ValidationError("tokens must be a list")
+            tok_set = set()
+            parsed_tokens = []
+            active_callers = set()
+            for t in tokens:
+                if not isinstance(t, list) or len(t) != 3:
+                    raise ValidationError("invalid token")
+                tok, caller, active = t
+                if not isinstance(tok, str) or tok == "" or tok in tok_set:
+                    raise ValidationError("invalid token")
+                if type(active) is not int or active not in (0, 1):
+                    raise ValidationError("invalid token active")
+                if not isinstance(caller, str):
+                    raise ValidationError("invalid caller")
+                if caller.startswith("role:"):
+                    if caller[5:] not in ("feed", "scanner", "ops"):
+                        raise ValidationError("invalid caller role")
+                elif caller.startswith("team:"):
+                    if caller[5:] not in team_set:
+                        raise ValidationError("unknown team caller")
+                else:
+                    raise ValidationError("invalid caller")
+                if active and caller in active_callers:
+                    raise ValidationError("duplicate active caller")
+                if active:
+                    active_callers.add(caller)
+                tok_set.add(tok)
+                parsed_tokens.append((tok, caller, active))
+            releases = payload["releases"]
+            if not isinstance(releases, list):
+                raise ValidationError("releases must be a list")
+            parsed_releases = []
+            rel_pkg = []
+            rel_ver = []
+            for r in releases:
+                if not isinstance(r, list) or len(r) != 3:
+                    raise ValidationError("invalid release")
+                pname = validate_package(r[0])
+                validate_version(r[1])
+                parsed_releases.append((pname, r[1], r[2]))
+                rel_pkg.append(pname)
+                rel_ver.append(r[1])
+            nrel = len(parsed_releases)
+            advisories = payload["advisories"]
+            if not isinstance(advisories, list):
+                raise ValidationError("advisories must be a list")
+            parsed_advisories = []
+            adv_ids = []
+            adv_pkg = []
+            adv_id_set = set()
+            for a in advisories:
+                if not isinstance(a, list) or len(a) != 7:
+                    raise ValidationError("invalid advisory")
+                aid = a[0]
+                validate_id(aid)
+                if aid in adv_id_set:
+                    raise ValidationError("duplicate advisory")
+                adv_id_set.add(aid)
+                pname = validate_package(a[1])
+                ranges = validate_ranges(a[2])
+                sev = validate_int_range(a[3], 0, 100)
+                like = validate_int_range(a[4], 0, 1000)
+                if type(a[5]) is not int or a[5] < 0:
+                    raise ValidationError("invalid day")
+                exp = a[6]
+                if exp is not None and (type(exp) is not int or exp < 0):
+                    raise ValidationError("invalid day")
+                adv_ids.append(aid)
+                adv_pkg.append(pname)
+                parsed_advisories.append((aid, pname, ranges, sev, like, a[5], exp))
+            deployments = payload["deployments"]
+            if not isinstance(deployments, list):
+                raise ValidationError("deployments must be a list")
+            parsed_deps = []
+            dep_ids = []
+            dep_id_set = set()
+            for d in deployments:
+                if not isinstance(d, list) or len(d) != 6:
+                    raise ValidationError("invalid deployment")
+                did, tid, crit, wins, last_scan, idxs = d
+                validate_id(did)
+                if did in dep_id_set:
+                    raise ValidationError("duplicate deployment")
+                dep_id_set.add(did)
+                dep_ids.append(did)
+                validate_id(tid)
+                if tid not in team_set:
+                    raise ValidationError("unknown deployment team")
+                crit = validate_int_range(crit, 1, 5)
+                wins = validate_windows(wins)
+                if last_scan is not None and (type(last_scan) is not int or last_scan < 0):
+                    raise ValidationError("invalid day")
+                pkgs = {}
+                for idx in idxs:
+                    pname = rel_pkg[idx]
+                    if pname in pkgs:
+                        raise ValidationError("duplicate package")
+                    pkgs[pname] = rel_ver[idx]
+                parsed_deps.append((did, tid, crit, wins, last_scan,
+                                    [(did, p, v) for p, v in pkgs.items()]))
+            ndep = len(parsed_deps)
+            scans = payload["scans"]
+            if not isinstance(scans, list):
+                raise ValidationError("scans must be a list")
+            parsed_scans = []
+            for sc in scans:
+                if not isinstance(sc, list) or len(sc) != 3:
+                    raise ValidationError("invalid scan")
+                di, day, idxs = sc
+                if type(day) is not int or day < 0:
+                    raise ValidationError("invalid day")
+                did = dep_ids[di]
+                pkgs = [[rel_pkg[i], rel_ver[i]] for i in idxs]
+                parsed_scans.append((did, day, pkgs))
+            changes = payload["changes"]
+            if not isinstance(changes, list):
+                raise ValidationError("changes must be a list")
+            parsed_changes = []
+            for ch in changes:
+                if not isinstance(ch, list) or len(ch) != 4:
+                    raise ValidationError("invalid change")
+                di, day, crit, wins = ch
+                if type(day) is not int or day < 0:
+                    raise ValidationError("invalid day")
+                if crit is not None:
+                    crit = validate_int_range(crit, 1, 5)
+                if wins is not None:
+                    wins = validate_windows(wins)
+                if crit is None and wins is None:
+                    raise ValidationError("empty change")
+                parsed_changes.append((dep_ids[di], day, crit, wins))
+            exposures = payload["exposures"]
+            if not isinstance(exposures, list):
+                raise ValidationError("exposures must be a list")
+            parsed_exposures = []
+            for e in exposures:
+                if not isinstance(e, list) or len(e) != 6:
+                    raise ValidationError("invalid exposure")
+                di, ai, ri, opened, fix_by, is_open = e
+                did = dep_ids[di]
+                aid = adv_ids[ai]
+                pname = rel_pkg[ri]
+                if adv_pkg[ai] != pname:
+                    raise ValidationError("exposure package mismatch")
+                parsed_exposures.append((did, aid, pname, rel_ver[ri],
+                                         opened, fix_by, is_open))
+            plans = payload["plans"]
+            if not isinstance(plans, list):
+                raise ValidationError("plans must be a list")
+            parsed_plans = []
+            for p in plans:
+                if not isinstance(p, list) or len(p) != 3:
+                    raise ValidationError("invalid plan")
+                day = p[0]
+                if type(day) is not int or day < 0:
+                    raise ValidationError("invalid day")
+                slots = validate_int_range(p[1], 0, 1000)
+                ups = [[dep_ids[di], rel_pkg[ri], rel_ver[ri]]
+                       for di, ri in p[2]]
+                parsed_plans.append((day, slots, ups))
+            idems = payload["idempotency"]
+            if not isinstance(idems, list):
+                raise ValidationError("idempotency must be a list")
+            parsed_idems = [(c, k, pth, "h:" + bh, st, rz)
+                            for c, k, pth, bh, st, rz in idems]
+        except ValidationError:
+            raise
+        except Exception:
+            raise ValidationError("invalid export payload")
         return {
             "highest_day": highest_day,
             "teams": list(team_set),
@@ -917,48 +1245,64 @@ class Service:
         doc = self.read_json(read_body)
         state = self.validate_export_doc(doc)
         c = self.conn
-        c.execute("BEGIN IMMEDIATE")
+        gc_was = gc.isenabled()
+        gc.disable()
         try:
-            for table in ("idempotency", "plans", "exposures", "changes", "scans",
-                          "advisories", "releases", "deployment_packages",
-                          "deployments", "tokens", "teams"):
-                c.execute(f"DELETE FROM {table}")
-            for tid in state["teams"]:
-                c.execute("INSERT INTO teams(team_id) VALUES(?)", (tid,))
-            for tok, caller, active in state["tokens"]:
-                c.execute("INSERT INTO tokens(token, caller, active) VALUES(?, ?, ?)", (tok, caller, active))
-            for did, tid, crit, windows, last_scan, pkgs in state["deployments"]:
-                c.execute("INSERT INTO deployments(deployment_id, team_id, criticality, windows, last_scan_day) VALUES(?, ?, ?, ?, ?)",
-                          (did, tid, crit, dumps(windows), last_scan))
-                for pdid, pname, ver in pkgs:
-                    c.execute("INSERT INTO deployment_packages(deployment_id, package, version) VALUES(?, ?, ?)",
-                              (pdid, pname, ver))
-            for pname, ver, day in state["releases"]:
-                c.execute("INSERT INTO releases(package, version, day) VALUES(?, ?, ?)", (pname, ver, day))
-            for aid, pname, ranges, sev, like, pub, exp in state["advisories"]:
-                c.execute("INSERT INTO advisories(advisory_id, package, ranges, severity, likelihood, published_day, exploited_day) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                          (aid, pname, dumps(ranges), sev, like, pub, exp))
-            for did, day, pkgs in state["scans"]:
-                c.execute("INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
-                          (did, day, dumps(pkgs)))
-            for did, day, crit, wins in state["changes"]:
-                c.execute("INSERT INTO changes(deployment_id, day, criticality, windows) VALUES(?, ?, ?, ?)",
-                          (did, day, crit, None if wins is None else dumps(wins)))
-            for did, aid, pname, ver, opened, fix_by, is_open in state["exposures"]:
-                c.execute("INSERT INTO exposures(deployment_id, advisory_id, package, version, opened_day, fix_by, open) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                          (did, aid, pname, ver, opened, fix_by, is_open))
-            for day, slots, ups in state["plans"]:
-                c.execute("INSERT INTO plans(day, slots, upgrades) VALUES(?, ?, ?)", (day, slots, dumps(ups)))
-            for caller, key, path, body, status, response, bz, rz in state["idempotency"]:
-                c.execute("INSERT INTO idempotency(caller, key, path, body, status, response, body_z, response_z) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                          (caller, key, path, body, status, response, bz, rz))
-            self.set_highest_day(state["highest_day"])
-            c.execute("COMMIT")
-            self._load_caches()
-            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except Exception:
-            c.execute("ROLLBACK")
-            raise
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                for table in ("idempotency", "plans", "exposures", "changes", "scans",
+                              "advisories", "releases", "deployment_packages",
+                              "deployments", "tokens", "teams"):
+                    c.execute(f"DELETE FROM {table}")
+                for index in ("idx_adv_package", "idx_dp_package", "idx_exp_open",
+                              "idx_exp_dep", "uniq_open_exposure"):
+                    c.execute(f"DROP INDEX IF EXISTS {index}")
+                c.executemany("INSERT INTO teams(team_id) VALUES(?)",
+                              [(tid,) for tid in state["teams"]])
+                c.executemany("INSERT INTO tokens(token, caller, active) VALUES(?, ?, ?)",
+                              state["tokens"])
+                dep_rows = []
+                dp_rows = []
+                for did, tid, crit, windows, last_scan, pkgs in state["deployments"]:
+                    dep_rows.append((did, tid, crit, dumps(windows), last_scan))
+                    dp_rows.extend(pkgs)
+                c.executemany("INSERT INTO deployments(deployment_id, team_id, criticality, windows, last_scan_day) VALUES(?, ?, ?, ?, ?)",
+                              dep_rows)
+                c.executemany("INSERT INTO deployment_packages(deployment_id, package, version) VALUES(?, ?, ?)",
+                              dp_rows)
+                c.executemany("INSERT INTO releases(package, version, day) VALUES(?, ?, ?)",
+                              state["releases"])
+                c.executemany("INSERT INTO advisories(advisory_id, package, ranges, severity, likelihood, published_day, exploited_day) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                              [(aid, pname, dumps(ranges), sev, like, pub, exp)
+                               for aid, pname, ranges, sev, like, pub, exp in state["advisories"]])
+                c.executemany("INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
+                              [(did, day, dumps(pkgs)) for did, day, pkgs in state["scans"]])
+                c.executemany("INSERT INTO changes(deployment_id, day, criticality, windows) VALUES(?, ?, ?, ?)",
+                              [(did, day, crit, None if wins is None else dumps(wins))
+                               for did, day, crit, wins in state["changes"]])
+                c.executemany("INSERT INTO exposures(id, deployment_id, advisory_id, package, version, opened_day, fix_by, open) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                              [(i + 1, did, aid, pname, ver, opened, fix_by, is_open)
+                               for i, (did, aid, pname, ver, opened, fix_by, is_open)
+                               in enumerate(state["exposures"])])
+                c.executemany("INSERT INTO plans(day, slots, upgrades) VALUES(?, ?, ?)",
+                              [(day, slots, dumps(ups)) for day, slots, ups in state["plans"]])
+                c.executemany("INSERT INTO idempotency(caller, key, path, body, status, response, body_z, response_z) VALUES(?, ?, ?, '', ?, '', ?, ?)",
+                              [(caller, key, path, status, bz, rz)
+                               for caller, key, path, bz, status, rz in state["idempotency"]])
+                self.set_highest_day(state["highest_day"])
+                c.execute("CREATE INDEX IF NOT EXISTS idx_adv_package ON advisories(package)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_dp_package ON deployment_packages(package)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_exp_open ON exposures(open, deployment_id, advisory_id)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_exp_dep ON exposures(open, deployment_id)")
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_open_exposure ON exposures(deployment_id, advisory_id) WHERE open = 1")
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+            self._apply_state(state)
+        finally:
+            if gc_was:
+                gc.enable()
         return 204, None
 
     def idem_key(self, headers):
@@ -969,12 +1313,18 @@ class Service:
 
     def idem_lookup(self, caller, key, path, body_canon):
         row = self.conn.execute(
-            "SELECT path, body, status, response FROM idempotency WHERE caller=? AND key=?",
+            "SELECT path, body_z, status, response_z FROM idempotency WHERE caller=? AND key=?",
             (caller, key)).fetchone()
         if row is None:
             return None
-        rpath, rbody, status, response = row
-        if rpath == path and rbody == body_canon:
+        rpath, bz, status, rz = row
+        if bz.startswith("h:"):
+            same = rpath == path and bz == "h:" + hash_body(body_canon)
+        else:
+            rbody = zlib.decompress(base64.b64decode(bz.encode("ascii"))).decode("utf-8")
+            same = rpath == path and rbody == body_canon
+        if same:
+            response = zlib.decompress(base64.b64decode(rz.encode("ascii"))).decode("utf-8")
             return (status, response)
         return (409, error_text("idempotency_key_reuse", "idempotency key reused"))
 
@@ -1012,7 +1362,6 @@ class Service:
             if day_accepted is not None:
                 self.set_highest_day(day_accepted)
             c.execute("COMMIT")
-            self.summary_cache = None
             self.export_cache = None
             return status, text
         except Exception:
@@ -1022,10 +1371,11 @@ class Service:
 
     def store_idem(self, caller, key, path, body_canon, status, response):
         rz = base64.b64encode(zlib.compress(response.encode("utf-8"), 6)).decode("ascii")
-        bz = base64.b64encode(zlib.compress(body_canon.encode("utf-8"), 6)).decode("ascii")
+        bh = "h:" + hash_body(body_canon)
         self.conn.execute(
-            "INSERT OR REPLACE INTO idempotency(caller, key, path, body, status, response, body_z, response_z) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (caller, key, path, body_canon, status, response, bz, rz))
+            "INSERT OR REPLACE INTO idempotency(caller, key, path, body, status, response, body_z, response_z) VALUES(?, ?, ?, '', ?, '', ?, ?)",
+            (caller, key, path, status, bh, rz))
+        self.idem_rows[(caller, key)] = [caller, key, path, bh[2:], status, rz]
 
     def do_tokens(self, caller, headers, read_body):
         body = self.read_json(read_body)
@@ -1057,15 +1407,20 @@ class Service:
 
         def action():
             if team_id is not None:
-                if self.conn.execute("SELECT 1 FROM teams WHERE team_id=?", (team_id,)).fetchone() is None:
+                if team_id not in self.teams:
                     raise ApiError(404, "not_found", "unknown team")
                 new_caller = f"team:{team_id}"
             else:
                 new_caller = f"role:{role}"
-            if self.conn.execute("SELECT 1 FROM tokens WHERE token=?", (token,)).fetchone() is not None:
+            if token in self.tokens_state:
                 raise ApiError(409, "token_taken", "token already held")
             self.conn.execute("UPDATE tokens SET active=0 WHERE caller=? AND active=1", (new_caller,))
             self.conn.execute("INSERT INTO tokens(token, caller, active) VALUES(?, ?, 1)", (token, new_caller))
+            for old_tok, rec in self.tokens_state.items():
+                if rec[0] == new_caller and rec[1]:
+                    rec[1] = 0
+            self.tokens_state[token] = [new_caller, 1]
+            self.tokens_all.add(token)
             for old_tok in [t for t, c in self.tokens_cache.items() if c == new_caller]:
                 del self.tokens_cache[old_tok]
             self.tokens_cache[token] = new_caller
@@ -1086,12 +1441,15 @@ class Service:
         key = self.idem_key(headers)
 
         def action():
-            if self.conn.execute("SELECT 1 FROM releases WHERE package=? AND version=?", (package, version)).fetchone() is not None:
+            if version in self.release_versions.get(package, ()):
                 raise ApiError(409, "already_released", "release already exists")
             self.conn.execute("INSERT INTO releases(package, version, day) VALUES(?, ?, ?)", (package, version, day))
             bisect.insort(self.release_cache.setdefault(package, []), (parse_version(version), version))
+            self.release_versions.setdefault(package, set()).add(version)
+            self.release_index[(package, version)] = len(self.release_list)
+            self.release_list.append((package, version, day))
             self.pkg_plan_cache.pop(package, None)
-            self._warm_pkg(package)
+            self.mask_cache.pop(package, None)
             return 201, {"release": {"package": package, "version": version, "day": day}}, day
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
@@ -1140,7 +1498,7 @@ class Service:
         key = self.idem_key(headers)
 
         def action():
-            if self.conn.execute("SELECT 1 FROM advisories WHERE advisory_id=?", (advisory_id,)).fetchone() is not None:
+            if advisory_id in self.adv_by_id:
                 raise ApiError(409, "already_exists", "advisory already exists")
             self.conn.execute(
                 "INSERT INTO advisories(advisory_id, package, ranges, severity, likelihood, published_day, exploited_day) VALUES(?, ?, ?, ?, ?, ?, NULL)",
@@ -1149,29 +1507,32 @@ class Service:
                    "severity": severity, "likelihood": likelihood,
                    "published_day": day, "exploited_day": None}
             lst = self.pkg_advs.setdefault(package, [])
+            parsed_ranges = parse_ranges_parsed(ranges)
             self.adv_by_id[advisory_id] = {
                 "id": advisory_id, "package": package, "ranges": ranges,
-                "ranges_parsed": parse_ranges_parsed(ranges),
+                "ranges_parsed": parsed_ranges,
                 "severity": severity, "likelihood": likelihood, "published_day": day,
                 "exploited_day": None, "idx": len(lst)}
             lst.append(advisory_id)
+            self.adv_index[advisory_id] = len(self.adv_order)
+            self.adv_order.append(advisory_id)
+            self.adv_rows[advisory_id] = [advisory_id, package, ranges, severity, likelihood, day, None]
             self.mask_cache.pop(package, None)
             self.pkg_plan_cache.pop(package, None)
-            parsed_ranges = parse_ranges_parsed(ranges)
-            rows = self.conn.execute(
-                "SELECT deployment_id, version FROM deployment_packages WHERE package=?", (package,)).fetchall()
-            inserted = False
-            for did, ver in rows:
+            fix = day + fix_by_days(severity)
+            a_idx = self.adv_index[advisory_id]
+            for did, ver in self.pkg_running.get(package, {}).items():
                 if inside_parsed(parse_version(ver), parsed_ranges):
-                    self.conn.execute(
+                    cur = self.conn.execute(
                         "INSERT INTO exposures(deployment_id, advisory_id, package, version, opened_day, fix_by, open) VALUES(?, ?, ?, ?, ?, ?, 1)",
-                        (did, advisory_id, package, ver, day, day + fix_by_days(severity)))
-                    fix = day + fix_by_days(severity)
-                    self.open_exp[(did, advisory_id)] = [package, ver, day, fix]
+                        (did, advisory_id, package, ver, day, fix))
+                    eid = cur.lastrowid
+                    self.exp_rows[eid] = [self.dep_index[did], a_idx,
+                                          self.release_index[(package, ver)], day, fix, 1]
+                    self.dep_open.setdefault(did, {})[advisory_id] = [eid, package, ver, day, fix]
                     self.dep_pairs.setdefault(did, {}).setdefault(package, {})[advisory_id] = fix
                     self._row_add((did, advisory_id, package, ver, day, fix, self.team_of_dep[did]))
-                    inserted = True
-            self._warm_pkg(package)
+                    self.summary_cache = None
             return 201, {"advisory": adv}, day
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
@@ -1193,8 +1554,13 @@ class Service:
             if row[6] is not None:
                 raise ApiError(409, "already_exploited", "advisory already flagged exploited")
             self.conn.execute("UPDATE advisories SET exploited_day=? WHERE advisory_id=?", (day, advisory_id))
-            if advisory_id in self.adv_by_id:
-                self.adv_by_id[advisory_id]["exploited_day"] = day
+            adv = self.adv_by_id.get(advisory_id)
+            if adv is not None:
+                adv["exploited_day"] = day
+                self.adv_rows[advisory_id] = [
+                    advisory_id, adv["package"], adv["ranges"], adv["severity"],
+                    adv["likelihood"], adv["published_day"], day]
+                self.summary_cache = None
             return 200, {"advisory": self.advisory_obj_cached(advisory_id)}, day
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
@@ -1221,7 +1587,7 @@ class Service:
         }
 
     def do_deployment_scans(self, caller, deployment_id, headers, read_body):
-        if self.conn.execute("SELECT 1 FROM deployments WHERE deployment_id=?", (deployment_id,)).fetchone() is None:
+        if deployment_id not in self.dep_info:
             raise ApiError(404, "not_found", "unknown deployment")
         body = self.read_json(read_body)
         require_exact(body, ("day", "packages"))
@@ -1242,19 +1608,37 @@ class Service:
         key = self.idem_key(headers)
 
         def action():
+            rel = self.release_versions
             for pname, ver in parsed.items():
-                if self.conn.execute("SELECT 1 FROM releases WHERE package=? AND version=?", (pname, ver)).fetchone() is None:
+                if ver not in rel.get(pname, ()):
                     raise ApiError(409, "unknown_release", "package version not released")
+            old_pkgs = self.dep_pkgs.get(deployment_id, {})
+            same = parsed == old_pkgs
+            didx = self.dep_index[deployment_id]
+            pairs = [[p, parsed[p]] for p in sorted(parsed)]
+            ridxs = [self.release_index[(p, v)] for p, v in pairs]
             self.conn.execute("INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
-                              (deployment_id, day, dumps([{"package": p, "version": parsed[p]} for p in sorted(parsed)])))
-            self.conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?", (deployment_id,))
-            for pname, ver in parsed.items():
-                self.conn.execute("INSERT INTO deployment_packages(deployment_id, package, version) VALUES(?, ?, ?)",
-                                  (deployment_id, pname, ver))
+                              (deployment_id, day, dumps(pairs)))
+            self.scan_rows.append([didx, day, ridxs])
+            if not same:
+                self.conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?", (deployment_id,))
+                self.conn.executemany(
+                    "INSERT INTO deployment_packages(deployment_id, package, version) VALUES(?, ?, ?)",
+                    [(deployment_id, pname, ver) for pname, ver in parsed.items()])
+                running = self.pkg_running
+                for pname in old_pkgs:
+                    if pname not in parsed:
+                        pmap = running.get(pname)
+                        if pmap is not None:
+                            pmap.pop(deployment_id, None)
+                            if not pmap:
+                                del running[pname]
+                for pname, ver in parsed.items():
+                    running.setdefault(pname, {})[deployment_id] = ver
+                self.dep_pkgs[deployment_id] = dict(parsed)
+                self.refresh_exposures(deployment_id, day)
             self.conn.execute("UPDATE deployments SET last_scan_day=? WHERE deployment_id=?", (day, deployment_id))
-            self.dep_pkgs[deployment_id] = dict(parsed)
             self.dep_last_scan[deployment_id] = day
-            self.refresh_exposures(deployment_id, day)
             return 200, {"deployment": self.deployment_record(deployment_id)}, day
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
@@ -1271,52 +1655,82 @@ class Service:
                 adv = self.adv_by_id[aid]
                 if inside_parsed(vt, adv["ranges_parsed"]):
                     desired[aid] = (pkg, ver, adv["severity"])
-        existing = self.conn.execute(
-            "SELECT id, advisory_id, package, version, opened_day, fix_by "
-            "FROM exposures WHERE open=1 AND deployment_id=?", (deployment_id,)).fetchall()
         team = self.team_of_dep[deployment_id]
-        for eid, aid, pkg, ver, opened, fix_by in existing:
-            old_row = (deployment_id, aid, pkg, ver, opened, fix_by, team)
-            if aid in desired:
-                apkg, aver, sev = desired.pop(aid)
-                if pkg != apkg or ver != aver:
-                    self._row_remove(old_row)
-                    self.conn.execute("UPDATE exposures SET package=?, version=? WHERE id=?",
-                                      (apkg, aver, eid))
-                    self.open_exp[(deployment_id, aid)] = [apkg, aver, opened, fix_by]
-                    new_row = (deployment_id, aid, apkg, aver, opened, fix_by, team)
-                    if pkg != apkg:
+        didx = self.dep_index[deployment_id]
+        adv_index = self.adv_index
+        rel_index = self.release_index
+        changed = False
+        dop = self.dep_open.get(deployment_id)
+        pmap = self.dep_pairs.get(deployment_id)
+        if dop:
+            for aid in list(dop.keys()):
+                eid, pkg, ver, opened, fix_by = dop[aid]
+                old_row = (deployment_id, aid, pkg, ver, opened, fix_by, team)
+                if aid in desired:
+                    apkg, aver, sev = desired.pop(aid)
+                    if pkg != apkg or ver != aver:
                         self._row_remove(old_row)
-                    self._row_add(new_row)
-                elif self.open_exp.get((deployment_id, aid)) != [apkg, aver, opened, fix_by]:
+                        self.conn.execute("UPDATE exposures SET package=?, version=? WHERE id=?",
+                                          (apkg, aver, eid))
+                        dop[aid] = [eid, apkg, aver, opened, fix_by]
+                        self.exp_rows[eid] = [didx, adv_index[aid],
+                                              rel_index[(apkg, aver)], opened, fix_by, 1]
+                        new_row = (deployment_id, aid, apkg, aver, opened, fix_by, team)
+                        self._row_add(new_row)
+                        if pmap is not None:
+                            if pkg != apkg:
+                                amap = pmap.get(pkg)
+                                if amap is not None:
+                                    amap.pop(aid, None)
+                                    if not amap:
+                                        pmap.pop(pkg, None)
+                            pmap.setdefault(apkg, {})[aid] = fix_by
+                            if not pmap:
+                                self.dep_pairs.pop(deployment_id, None)
+                                pmap = None
+                        changed = True
+                    else:
+                        if pmap is not None:
+                            pmap.setdefault(pkg, {})[aid] = fix_by
+                else:
                     self._row_remove(old_row)
-                    self.open_exp[(deployment_id, aid)] = [apkg, aver, opened, fix_by]
-                    self._row_add(old_row)
-                self.dep_pairs.setdefault(deployment_id, {}).setdefault(apkg, {})[aid] = fix_by
-            else:
-                self._row_remove(old_row)
-                self.conn.execute("UPDATE exposures SET open=0 WHERE id=?", (eid,))
-                self.open_exp.pop((deployment_id, aid), None)
-                pmap = self.dep_pairs.get(deployment_id)
-                if pmap is not None:
-                    amap = pmap.get(pkg)
-                    if amap is not None:
-                        amap.pop(aid, None)
-                        if not amap:
-                            del pmap[pkg]
-                    if not pmap:
-                        del self.dep_pairs[deployment_id]
-        for aid, (pkg, ver, sev) in desired.items():
-            new_fix = day + fix_by_days(sev)
-            self.conn.execute(
-                "INSERT INTO exposures(deployment_id, advisory_id, package, version, opened_day, fix_by, open) VALUES(?, ?, ?, ?, ?, ?, 1)",
-                (deployment_id, aid, pkg, ver, day, new_fix))
-            self.open_exp[(deployment_id, aid)] = [pkg, ver, day, new_fix]
-            self.dep_pairs.setdefault(deployment_id, {}).setdefault(pkg, {})[aid] = new_fix
-            self._row_add((deployment_id, aid, pkg, ver, day, new_fix, team))
+                    self.conn.execute("UPDATE exposures SET open=0 WHERE id=?", (eid,))
+                    self.exp_rows[eid] = [didx, adv_index[aid],
+                                          rel_index[(pkg, ver)], opened, fix_by, 0]
+                    del dop[aid]
+                    if pmap is not None:
+                        amap = pmap.get(pkg)
+                        if amap is not None:
+                            amap.pop(aid, None)
+                            if not amap:
+                                pmap.pop(pkg, None)
+                        if not pmap:
+                            self.dep_pairs.pop(deployment_id, None)
+                            pmap = None
+                    changed = True
+            if not dop:
+                self.dep_open.pop(deployment_id, None)
+        if desired:
+            dop = self.dep_open.setdefault(deployment_id, {})
+            if pmap is None:
+                pmap = self.dep_pairs.setdefault(deployment_id, {})
+            for aid, (pkg, ver, sev) in desired.items():
+                new_fix = day + fix_by_days(sev)
+                cur = self.conn.execute(
+                    "INSERT INTO exposures(deployment_id, advisory_id, package, version, opened_day, fix_by, open) VALUES(?, ?, ?, ?, ?, ?, 1)",
+                    (deployment_id, aid, pkg, ver, day, new_fix))
+                eid = cur.lastrowid
+                dop[aid] = [eid, pkg, ver, day, new_fix]
+                pmap.setdefault(pkg, {})[aid] = new_fix
+                self._row_add((deployment_id, aid, pkg, ver, day, new_fix, team))
+                self.exp_rows[eid] = [didx, adv_index[aid],
+                                      rel_index[(pkg, ver)], day, new_fix, 1]
+            changed = True
+        if changed:
+            self.summary_cache = None
 
     def do_deployment_changes(self, caller, deployment_id, headers, read_body):
-        if self.conn.execute("SELECT 1 FROM deployments WHERE deployment_id=?", (deployment_id,)).fetchone() is None:
+        if deployment_id not in self.dep_info:
             raise ApiError(404, "not_found", "unknown deployment")
         body = self.read_json(read_body)
         allowed = {"day", "criticality", "windows"}
@@ -1338,7 +1752,7 @@ class Service:
         key = self.idem_key(headers)
 
         def action():
-            if self.conn.execute("SELECT 1 FROM deployments WHERE deployment_id=?", (deployment_id,)).fetchone() is None:
+            if deployment_id not in self.dep_info:
                 raise ApiError(404, "not_found", "unknown deployment")
             if crit is not None:
                 self.conn.execute("UPDATE deployments SET criticality=? WHERE deployment_id=?", (crit, deployment_id))
@@ -1356,6 +1770,9 @@ class Service:
                         mask |= 1 << w
                     info[1] = mask
                     info[2] = list(wins)
+            self.change_rows.append([self.dep_index[deployment_id], day, crit, wins])
+            if crit is not None:
+                self.summary_cache = None
             return 200, {"deployment": self.deployment_record(deployment_id)}, day
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
@@ -1456,23 +1873,25 @@ class Service:
             risk = 0
             dep_info = self.dep_info
             adv_by_id = self.adv_by_id
-            for (did, aid), (_pkg, _ver, _opened, fix_by) in self.open_exp.items():
+            for did, dop in self.dep_open.items():
                 crit = dep_info[did][0]
-                adv = adv_by_id[aid]
-                sev = adv["severity"]
-                exp = adv["exploited_day"]
-                count += 1
-                late = day > fix_by
-                if late:
-                    overdue += 1
-                if exp is not None:
-                    exploited_open += 1
-                w = crit * sev
-                if exp is not None and exp <= day:
-                    w *= 10
-                if late:
-                    w *= 5
-                risk += w
+                for aid, rec in dop.items():
+                    fix_by = rec[4]
+                    adv = adv_by_id[aid]
+                    sev = adv["severity"]
+                    exp = adv["exploited_day"]
+                    count += 1
+                    late = day > fix_by
+                    if late:
+                        overdue += 1
+                    if exp is not None:
+                        exploited_open += 1
+                    w = crit * sev
+                    if exp is not None and exp <= day:
+                        w *= 10
+                    if late:
+                        w *= 5
+                    risk += w
             text = dumps({"day": day, "open_exposures": count, "overdue": overdue,
                           "exploited_open": exploited_open, "risk": risk})
             self.summary_cache = text
@@ -1488,11 +1907,15 @@ class Service:
         key = self.idem_key(headers)
 
         def action():
-            if self.conn.execute("SELECT 1 FROM plans WHERE day=?", (day,)).fetchone() is not None:
+            if day in self.plan_days:
                 raise ApiError(409, "already_planned", "plan already exists for day")
             upgrades = self.compute_plan(day, slots)
+            up_rows = [[u["deployment_id"], u["package"], u["version"]] for u in upgrades]
             self.conn.execute("INSERT INTO plans(day, slots, upgrades) VALUES(?, ?, ?)",
-                              (day, slots, dumps(upgrades)))
+                              (day, slots, dumps(up_rows)))
+            uidx = [[self.dep_index[u[0]], self.release_index[(u[1], u[2])]] for u in up_rows]
+            self.plan_rows.append([day, slots, uidx])
+            self.plan_days.add(day)
             return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}, day
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
@@ -1562,7 +1985,7 @@ class Service:
         return result
 
     def compute_plan(self, day, slots):
-        if slots <= 0 or not self.open_exp:
+        if slots <= 0 or not self.dep_open:
             return []
         bit = 1 << (day % 7)
         horizon = 90
