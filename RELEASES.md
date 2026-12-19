@@ -38,3 +38,23 @@
   three full-scale runs with no tail spike.
 - **Carried forward:** `stage-2/` files copied to `stage-3/` as the starting point for
   stage 3. `stage-2/` is frozen from this point.
+
+## Stage 3 — Requirements, top-level via, dependency plans, as_of history, stage-2 import
+
+- **Released revision:** `1ac9a2c28bc4e9375b68f11af85ad3f020ca8a55` (tag `stage-3`)
+- **Released folder:** `stage-3/` (`app.py`, `RUN.md`, `Dockerfile`)
+- **Ledger rows:** S3-01..S3-17 and regression S1-01..S1-45, S2-01..S2-30 all accepted
+  against `1ac9a2c`.
+- **Verifier receipt:** PASS, failing rows none
+  (`factory/verifier-stage3/artifacts/receipt-1ac9a2c.md`). C1 build/start/health +
+  Playwright dashboard with live stage-3 data (0 external requests, 0 console errors);
+  C2 isolated harness stages 1,2,3 pass, stage 4 overshoot fails, claimed stage 3;
+  C3 verifier stage-1 63/63, stage-2 33/33, stage-3 20/20, stage-2 checks incl. quarter
+  and LOAD2 PASS, scout independent suite 57/57; C4 three full-scale runs 0 errors,
+  15,547 req/run, max normal 0.335/0.276/0.393 s (gate 0.5 s), max reset/import
+  1.222/0.950/1.224 s (gate 5 s); C5 plan quality strictly beats independent stage-3
+  starting policy on seeds 1-4 (1,383,910/3,385,565/2,944,790/2,938,105 vs
+  1,476,850/3,541,030/3,077,490/3,086,210); stage-2 scenario benchmark PASS; C6 scope
+  only stage-3/app.py + stage-3/RUN.md, stage-1/2 unchanged, no credentials.
+- **Carried forward:** `stage-3/` files copied to `stage-4/` as the starting point for
+  stage 4. `stage-3/` is frozen from this point.
