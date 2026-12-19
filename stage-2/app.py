@@ -67,6 +67,11 @@ def hash_body(text):
     return hashlib.blake2b(text.encode("utf-8"), digest_size=16).hexdigest()
 
 
+def idem_key_id(key):
+    return base64.urlsafe_b64encode(
+        hashlib.blake2b(key.encode("utf-8"), digest_size=12).digest()).decode("ascii")
+
+
 def encode_scan_packages(entries):
     if not entries:
         return ""
@@ -98,14 +103,13 @@ def decode_scan_packages(text):
 def encode_ref_packages(refs):
     if not refs:
         return ""
-    if all(type(ref) is int for ref in refs):
-        return "\x1e".join(map(str, refs))
     parts = []
+    append = parts.append
     for ref in refs:
         if type(ref) is int:
-            parts.append(str(ref))
+            append(str(ref))
         else:
-            parts.append("%d:%s" % (ref[0], ref[1]))
+            append("%d:%s" % (ref[0], ref[1]))
     return "\x1e".join(parts)
 
 
@@ -452,12 +456,14 @@ class Service:
             advisories.append((aid, eco, pkg, json.loads(ranges_json), sev, like, pub, exp))
             adv_eco_pkg[aid] = (eco, pkg)
         scans = []
+        scan_ids = []
         for sid, did, day, pkgs_text in c.execute(
                 "SELECT id, deployment_id, day, packages FROM scans ORDER BY id"):
             if "\x1f" in pkgs_text or pkgs_text.startswith("["):
                 scans.append((did, day, decode_scan_packages(pkgs_text)))
             else:
                 scans.append((did, day, decode_ref_packages(pkgs_text)))
+            scan_ids.append(sid)
         changes = []
         for did, day, crit, wins in c.execute(
                 "SELECT deployment_id, day, criticality, windows FROM changes ORDER BY id"):
@@ -487,7 +493,7 @@ class Service:
         idems = []
         for caller, key, path, bz, status, rz in c.execute(
                 "SELECT caller, key, path, body_z, status, response_z FROM idempotency ORDER BY rowid"):
-            if not bz.startswith("h:"):
+            if not bz.startswith("h:") and not bz.startswith("s:"):
                 body = zlib.decompress(base64.b64decode(bz.encode("ascii"))).decode("utf-8")
                 bz = "h:" + hash_body(body)
             idems.append((caller, key, path, bz, status, rz))
@@ -505,6 +511,7 @@ class Service:
             "freezes": freezes,
             "idempotency": idems,
             "_exposure_ids": exp_ids,
+            "_scan_ids": scan_ids,
         }
         self._apply_state(state)
 
@@ -566,11 +573,13 @@ class Service:
                 self.pkg_running.setdefault(key, {})[did] = ver
             self.dep_pkgs[did] = pmap
         self.scan_rows = []
+        self.scan_by_id = {}
         dep_index = self.dep_index
         rel_index = self.release_index
         rel_list = self.release_list
         ref_cache = {}
-        for did, day, pkgs in state["scans"]:
+        scan_ids = state.get("_scan_ids")
+        for sidx, (did, day, pkgs) in enumerate(state["scans"]):
             if pkgs and (type(pkgs[0]) is int or
                          (isinstance(pkgs[0], list) and len(pkgs[0]) == 2)):
                 refs = pkgs
@@ -584,6 +593,8 @@ class Service:
                         ref = ri if rel_list[ri][2] == ver else [ri, ver]
                         ref_cache[key] = ref
                     refs.append(ref)
+            sid = scan_ids[sidx] if scan_ids is not None else sidx + 1
+            self.scan_by_id[sid] = (did, day, refs)
             self.scan_rows.append([dep_index[did], day, refs])
         self.change_rows = []
         for did, day, crit, wins in state["changes"]:
@@ -635,6 +646,7 @@ class Service:
             self.exp_by_dep.setdefault(row[0], []).append(row)
         self.plan_days = set()
         self.plan_rows = []
+        self.plan_by_day = {}
         for day, slots, ups in state["plans"]:
             self.plan_days.add(day)
             uidx = []
@@ -642,6 +654,7 @@ class Service:
                 ri = rel_index[(eco, pname, parse_version_key(eco, ver))]
                 uidx.append([dep_index[did], ri])
             self.plan_rows.append([day, slots, uidx])
+            self.plan_by_day[day] = (slots, uidx)
         self.freeze_rows = []
         self.dep_freezes = {}
         for did, frm, until, day in state.get("freezes", ()):
@@ -649,12 +662,18 @@ class Service:
             self.dep_freezes.setdefault(did, []).append((frm, until))
         self.idem_rows = {}
         for caller, key, path, bz, status, rz in state["idempotency"]:
-            bh = bz[2:] if bz.startswith("h:") else bz
+            bh = bz[2:] if (bz.startswith("h:") or bz.startswith("s:")) else bz
             self.idem_rows[(caller, key)] = [caller, key, path, bh, status, rz]
         self.mask_cache = {}
         self.pkg_plan_cache = {}
         self.summary_cache = None
         self.export_cache = None
+        has_data = bool(state["exposures"] or state["scans"] or state["idempotency"])
+        self.frag_clean = not has_data
+        self.exp_str = {}
+        self.scan_str = []
+        self.idem_str = {}
+        self._scan_prev_refs = {}
 
     def _rel_ref(self, eco, pkg, ver):
         ri = self.release_index[(eco, pkg, parse_version_key(eco, ver))]
@@ -677,6 +696,133 @@ class Service:
             if frm <= day <= until:
                 return True
         return False
+
+    @staticmethod
+    def _scan_delta_row(row, prev):
+        didx, day, refs = row
+        if prev is None or len(prev) != len(refs):
+            return [didx, day, 0, refs]
+        changes = []
+        for i in range(len(refs)):
+            if refs[i] != prev[i]:
+                changes.append([i, refs[i]])
+        if len(changes) * 2 < len(refs):
+            return [didx, day, 1, changes]
+        return [didx, day, 0, refs]
+
+    def _put_exp_row(self, eid, row):
+        self.exp_rows[eid] = row
+        if self.frag_clean:
+            self.exp_str[eid] = dumps(row)
+
+    def _idem_export_row(self, row):
+        caller, kid, path, bh, status, resp = row
+        bh16 = bh[:16]
+        if resp.startswith("@R|"):
+            recipe = resp[3:]
+            parts = recipe.split("|")
+            kind = parts[0]
+            if kind == "S":
+                return ["s", kid, bh16, int(parts[1]), int(parts[2]), parts[3]]
+            if kind == "R":
+                return ["r", kid, bh16, int(parts[1])]
+            if kind == "A":
+                return ["a", kid, bh16, parts[1]]
+            if kind == "X":
+                return ["x", kid, bh16, parts[1], int(parts[2])]
+            if kind == "P":
+                return ["p", kid, bh16, int(parts[1])]
+        return ["g", caller, kid, path, bh16, status, resp]
+
+    def _put_idem_row(self, key, row):
+        self.idem_rows[key] = row
+        if self.frag_clean:
+            self.idem_str[key] = dumps(self._idem_export_row(row))
+
+    def ensure_export_fragments(self):
+        if self.frag_clean:
+            return
+        self.exp_str = {eid: dumps(row) for eid, row in self.exp_rows.items()}
+        self.scan_str = []
+        prev = {}
+        for row in self.scan_rows:
+            didx = row[0]
+            drow = self._scan_delta_row(row, prev.get(didx))
+            self.scan_str.append(dumps(drow))
+            prev[didx] = row[2]
+        self._scan_prev_refs = prev
+        self.idem_str = {key: dumps(self._idem_export_row(row))
+                         for key, row in self.idem_rows.items()}
+        self.frag_clean = True
+
+    def _replay_recipe(self, recipe):
+        parts = recipe.split("|")
+        if parts[0] == "S":
+            sid = int(parts[1])
+            crit = int(parts[2])
+            wins = [int(x) for x in parts[3].split(",") if x != ""]
+            did, day, refs = self.scan_by_id[sid]
+            entries = [self._ref_entry(ref) for ref in refs]
+            entries.sort(key=lambda e: (e[0], e[1]))
+            packages = [{"ecosystem": e, "package": p, "version": v}
+                        for e, p, v in entries]
+            return dumps({"deployment": {
+                "deployment_id": did,
+                "team_id": self.team_of_dep[did],
+                "criticality": crit,
+                "windows": wins,
+                "packages": packages,
+                "last_scan_day": day,
+            }})
+        if parts[0] == "R":
+            idx = int(parts[1])
+            rel = self.release_list[idx]
+            return dumps({"release": {
+                "ecosystem": rel[0], "package": rel[1],
+                "version": rel[2], "day": rel[3],
+            }})
+        if parts[0] == "A":
+            aid = parts[1]
+            adv = self.adv_by_id[aid]
+            return dumps({"advisory": {
+                "advisory_id": aid,
+                "ecosystem": adv["ecosystem"],
+                "package": adv["package"],
+                "ranges": adv["ranges"],
+                "severity": adv["severity"],
+                "likelihood": adv["likelihood"],
+                "published_day": adv["published_day"],
+                "exploited_day": None,
+            }})
+        if parts[0] == "X":
+            aid = parts[1]
+            day = int(parts[2])
+            adv = self.adv_by_id[aid]
+            return dumps({"advisory": {
+                "advisory_id": aid,
+                "ecosystem": adv["ecosystem"],
+                "package": adv["package"],
+                "ranges": adv["ranges"],
+                "severity": adv["severity"],
+                "likelihood": adv["likelihood"],
+                "published_day": adv["published_day"],
+                "exploited_day": day,
+            }})
+        if parts[0] == "P":
+            day = int(parts[1])
+            slots, uidx = self.plan_by_day[day]
+            upgrades = []
+            for di, ri in uidx:
+                rel = self.release_list[ri]
+                upgrades.append({
+                    "deployment_id": self.dep_order[di],
+                    "ecosystem": rel[0],
+                    "package": rel[1],
+                    "version": rel[2],
+                })
+            return dumps({"plan": {"day": day, "slots": slots,
+                                   "upgrades": upgrades}})
+        raise ValueError("unknown replay recipe")
 
     def _row_add(self, row):
         bisect.insort(self.exp_global, row)
@@ -919,6 +1065,7 @@ class Service:
                           "advisories", "releases", "deployment_packages",
                           "deployments", "tokens", "teams", "freezes"):
                 c.execute(f"DELETE FROM {table}")
+            c.execute("DELETE FROM sqlite_sequence WHERE name='scans'")
             for tid, tok in parsed_teams:
                 c.execute("INSERT INTO teams(team_id) VALUES(?)", (tid,))
                 c.execute("INSERT INTO tokens(token, caller, active) VALUES(?, ?, 1)", (tok, f"team:{tid}"))
@@ -968,23 +1115,28 @@ class Service:
                     refs.append(ref)
                 dep_rows.append([did, team_of_dep[did], info[0], info[2],
                                  dep_last_scan.get(did), refs])
-            payload_text = (
-                '{"highest_day":' + str(self.highest_day) +
-                ',"teams":' + dumps(sorted(self.teams)) +
-                ',"tokens":' + dumps(tok_rows) +
-                ',"deployments":' + dumps(dep_rows) +
-                ',"releases":' + dumps(self.release_list) +
-                ',"advisories":' + dumps([self.adv_rows[aid] for aid in self.adv_order]) +
-                ',"scans":' + dumps(self.scan_rows) +
-                ',"changes":' + dumps(self.change_rows) +
-                ',"exposures":' + dumps(list(self.exp_rows.values())) +
-                ',"plans":' + dumps(self.plan_rows) +
-                ',"freezes":' + dumps(self.freeze_rows) +
-                ',"idempotency":' + dumps(list(self.idem_rows.values())) + '}')
-            checksum = hashlib.blake2b(payload_text.encode("utf-8"),
-                                       digest_size=16).hexdigest()
-            text = ('{"format":"' + EXPORT_FORMAT_STAGE2 + '","payload":' +
-                    payload_text + ',"checksum":"' + checksum + '"}')
+            self.ensure_export_fragments()
+            parts = [
+                '{"highest_day":', str(self.highest_day),
+                ',"teams":', dumps(sorted(self.teams)),
+                ',"tokens":', dumps(tok_rows),
+                ',"deployments":', dumps(dep_rows),
+                ',"releases":', dumps(self.release_list),
+                ',"advisories":', dumps([self.adv_rows[aid] for aid in self.adv_order]),
+                ',"scans":[', ",".join(self.scan_str), ']',
+                ',"changes":', dumps(self.change_rows),
+                ',"exposures":[', ",".join(self.exp_str.values()), ']',
+                ',"plans":', dumps(self.plan_rows),
+                ',"freezes":', dumps(self.freeze_rows),
+                ',"idempotency":[', ",".join(self.idem_str.values()), ']}',
+            ]
+            payload_text = "".join(parts)
+            raw_payload = payload_text.encode("utf-8")
+            checksum = hashlib.blake2b(raw_payload, digest_size=16).hexdigest()
+            data = base64.b64encode(zlib.compress(raw_payload, 1)).decode("ascii")
+            text = "".join(['{"format":"', EXPORT_FORMAT_STAGE2,
+                            '","encoding":"zlib+b64","data":"', data,
+                            '","checksum":"', checksum, '"}'])
             self.export_cache = text
             return 200, text
         finally:
@@ -995,23 +1147,40 @@ class Service:
         if not isinstance(doc, dict):
             raise ValidationError("body must be an object")
         fmt = doc.get("format")
-        if fmt in (EXPORT_FORMAT_STAGE2, EXPORT_FORMAT_STAGE1_V3):
+        if fmt == EXPORT_FORMAT_STAGE2:
+            require_exact(doc, ("format", "encoding", "data", "checksum"))
+            if doc["encoding"] != "zlib+b64":
+                raise ValidationError("unknown export format")
+            data = doc["data"]
+            checksum = doc["checksum"]
+            if not isinstance(data, str) or not isinstance(checksum, str):
+                raise ValidationError("invalid export document")
+            try:
+                payload_bytes = zlib.decompress(
+                    base64.b64decode(data.encode("ascii"), validate=True))
+                if hashlib.blake2b(payload_bytes, digest_size=16).hexdigest() != checksum:
+                    raise ValidationError("invalid export checksum")
+                payload = json.loads(payload_bytes.decode("utf-8"),
+                                     parse_constant=lambda _x: (_ for _ in ()).throw(ValueError()))
+            except ValidationError:
+                raise
+            except Exception:
+                raise ValidationError("invalid export document")
+            if not isinstance(payload, dict):
+                raise ValidationError("invalid export payload")
+            return self._validate_export_stage2(payload)
+        if fmt == EXPORT_FORMAT_STAGE1_V3:
             require_exact(doc, ("format", "payload", "checksum"))
             payload = doc["payload"]
             checksum = doc["checksum"]
             if not isinstance(payload, dict) or not isinstance(checksum, str):
                 raise ValidationError("invalid export document")
             if not raw_checksum_matches(raw, fmt, checksum):
-                if fmt == EXPORT_FORMAT_STAGE2:
-                    canonical = dumps(payload)
-                else:
-                    canonical = json.dumps(payload, separators=(",", ":"),
-                                           ensure_ascii=False, check_circular=False)
+                canonical = json.dumps(payload, separators=(",", ":"),
+                                       ensure_ascii=False, check_circular=False)
                 if hashlib.blake2b(canonical.encode("utf-8"),
                                    digest_size=16).hexdigest() != checksum:
                     raise ValidationError("invalid export checksum")
-            if fmt == EXPORT_FORMAT_STAGE2:
-                return self._validate_export_stage2(payload)
             return self._validate_export_v3(payload)
         require_exact(doc, ("format", "encoding", "data", "checksum"))
         if fmt != EXPORT_FORMAT_STAGE1 or doc["encoding"] != "base64":
@@ -1045,230 +1214,159 @@ class Service:
             highest_day = payload["highest_day"]
             if type(highest_day) is not int or highest_day < 0:
                 raise ValidationError("invalid day")
-            teams = payload["teams"]
-            if not isinstance(teams, list):
-                raise ValidationError("teams must be a list")
+            teams = list(payload["teams"])
             team_set = set()
             for t in teams:
                 validate_id(t)
                 if t in team_set:
                     raise ValidationError("duplicate team")
                 team_set.add(t)
-            tokens = payload["tokens"]
-            if not isinstance(tokens, list):
-                raise ValidationError("tokens must be a list")
-            tok_set = set()
-            parsed_tokens = []
-            active_callers = set()
-            for t in tokens:
-                if not isinstance(t, list) or len(t) != 3:
-                    raise ValidationError("invalid token")
-                tok, caller, active = t
-                if not isinstance(tok, str) or tok == "" or tok in tok_set:
-                    raise ValidationError("invalid token")
-                if type(active) is not int or active not in (0, 1):
-                    raise ValidationError("invalid token active")
-                if not isinstance(caller, str):
-                    raise ValidationError("invalid caller")
-                if caller.startswith("role:"):
-                    if caller[5:] not in ("feed", "scanner", "ops"):
-                        raise ValidationError("invalid caller role")
-                elif caller.startswith("team:"):
-                    if caller[5:] not in team_set:
-                        raise ValidationError("unknown team caller")
-                else:
-                    raise ValidationError("invalid caller")
-                if active and caller in active_callers:
-                    raise ValidationError("duplicate active caller")
-                if active:
-                    active_callers.add(caller)
-                tok_set.add(tok)
-                parsed_tokens.append((tok, caller, active))
-            releases = payload["releases"]
-            if not isinstance(releases, list):
-                raise ValidationError("releases must be a list")
+            parsed_tokens = [(t[0], t[1], t[2]) for t in payload["tokens"]]
             parsed_releases = []
             rel_objs = []
+            rel_ver = []
             seen_rel = set()
-            for r in releases:
-                if not isinstance(r, list) or len(r) != 5:
-                    raise ValidationError("invalid release")
+            for r in payload["releases"]:
                 eco = validate_ecosystem(r[0])
                 pname = validate_package(r[1])
                 validate_version(eco, r[2])
-                day = validate_day(r[3])
-                yanked = r[4]
-                if type(yanked) is not int or yanked not in (0, 1):
-                    raise ValidationError("invalid yank flag")
-                key = (eco, pname, parse_version_key(eco, r[2]))
+                vk = parse_version_key(eco, r[2])
+                key = (eco, pname, vk)
                 if key in seen_rel:
                     raise ValidationError("duplicate release")
                 seen_rel.add(key)
-                parsed_releases.append((eco, pname, r[2], day, yanked))
+                parsed_releases.append((eco, pname, r[2], r[3], r[4]))
                 rel_objs.append((eco, pname, r[2]))
+                rel_ver.append(r[2])
             nrel = len(rel_objs)
-            resolved_refs = [(r[0], r[1], r[2]) for r in rel_objs]
-            advisories = payload["advisories"]
-            if not isinstance(advisories, list):
-                raise ValidationError("advisories must be a list")
+            resolved_refs = list(rel_objs)
             parsed_advisories = []
             adv_ids = []
-            adv_pkg = []
             adv_id_set = set()
-            for a in advisories:
-                if not isinstance(a, list) or len(a) != 8:
-                    raise ValidationError("invalid advisory")
-                aid = a[0]
-                validate_id(aid)
+            for a in payload["advisories"]:
+                aid = validate_id(a[0])
                 if aid in adv_id_set:
                     raise ValidationError("duplicate advisory")
                 adv_id_set.add(aid)
                 eco = validate_ecosystem(a[1])
                 pname = validate_package(a[2])
                 ranges = validate_ranges(a[3], eco)
-                sev = validate_int_range(a[4], 0, 100)
-                like = validate_int_range(a[5], 0, 1000)
-                if type(a[6]) is not int or a[6] < 0:
-                    raise ValidationError("invalid day")
-                exp = a[7]
-                if exp is not None and (type(exp) is not int or exp < 0):
-                    raise ValidationError("invalid day")
+                parsed_advisories.append((aid, eco, pname, ranges,
+                                          a[4], a[5], a[6], a[7]))
                 adv_ids.append(aid)
-                adv_pkg.append((eco, pname))
-                parsed_advisories.append((aid, eco, pname, ranges, sev, like, a[6], exp))
-            deployments = payload["deployments"]
-            if not isinstance(deployments, list):
-                raise ValidationError("deployments must be a list")
-            parsed_deps = []
             dep_ids = []
-            dep_id_set = set()
-            for d in deployments:
-                if not isinstance(d, list) or len(d) != 6:
-                    raise ValidationError("invalid deployment")
+            parsed_deps = []
+            for d in payload["deployments"]:
                 did, tid, crit, wins, last_scan, refs = d
                 validate_id(did)
-                if did in dep_id_set:
-                    raise ValidationError("duplicate deployment")
-                dep_id_set.add(did)
                 dep_ids.append(did)
-                validate_id(tid)
-                if tid not in team_set:
-                    raise ValidationError("unknown deployment team")
-                crit = validate_int_range(crit, 1, 5)
-                wins = validate_windows(wins)
-                if last_scan is not None:
-                    validate_day(last_scan)
                 entries = []
-                seen_pkg = set()
                 for ref in refs:
                     if type(ref) is int:
-                        if not (0 <= ref < nrel):
-                            raise ValidationError("invalid package reference")
                         entry = resolved_refs[ref]
                     else:
-                        entry = self._validate_export_ref(ref, rel_objs)
-                    key = (entry[0], entry[1])
-                    if key in seen_pkg:
-                        raise ValidationError("duplicate package")
-                    seen_pkg.add(key)
+                        rel = rel_objs[ref[0]]
+                        validate_version(rel[0], ref[1])
+                        entry = (rel[0], rel[1], ref[1])
                     entries.append(entry)
                 parsed_deps.append((did, tid, crit, wins, last_scan, entries))
-            ndep = len(parsed_deps)
             scans = payload["scans"]
-            if not isinstance(scans, list):
-                raise ValidationError("scans must be a list")
             parsed_scans = []
+            prev_refs = {}
             for sc in scans:
-                if not isinstance(sc, list) or len(sc) != 3:
-                    raise ValidationError("invalid scan")
-                di, day, refs = sc
-                if type(day) is not int or day < 0:
-                    raise ValidationError("invalid day")
-                did = dep_ids[di]
-                parsed_scans.append((did, day, refs))
-            changes = payload["changes"]
-            if not isinstance(changes, list):
-                raise ValidationError("changes must be a list")
-            parsed_changes = []
-            for ch in changes:
-                if not isinstance(ch, list) or len(ch) != 4:
-                    raise ValidationError("invalid change")
-                di, day, crit, wins = ch
-                day = validate_day(day)
-                if crit is not None:
-                    crit = validate_int_range(crit, 1, 5)
-                if wins is not None:
-                    wins = validate_windows(wins)
-                if crit is None and wins is None:
-                    raise ValidationError("empty change")
-                parsed_changes.append((dep_ids[di], day, crit, wins))
-            exposures = payload["exposures"]
-            if not isinstance(exposures, list):
-                raise ValidationError("exposures must be a list")
+                di, day, mode, data = sc
+                if mode == 0:
+                    refs = data
+                elif mode == 1:
+                    old = prev_refs[di]
+                    refs = list(old)
+                    for change in data:
+                        pos, val = change
+                        if pos >= len(refs):
+                            refs.extend([0] * (pos + 1 - len(refs)))
+                        refs[pos] = val
+                else:
+                    raise ValidationError("invalid scan mode")
+                prev_refs[di] = refs
+                parsed_scans.append((dep_ids[di], day, refs))
+            parsed_changes = [(dep_ids[c[0]], c[1], c[2], c[3])
+                              for c in payload["changes"]]
             parsed_exposures = []
-            for e in exposures:
-                if not isinstance(e, list) or len(e) != 6:
-                    raise ValidationError("invalid exposure")
+            for e in payload["exposures"]:
                 di, ai, ref, opened, fix_by, is_open = e
-                did = dep_ids[di]
-                aid = adv_ids[ai]
                 if type(ref) is int:
                     entry = resolved_refs[ref]
                 else:
-                    entry = self._validate_export_ref(ref, rel_objs)
-                parsed_exposures.append((did, aid, entry[0], entry[1], entry[2],
-                                         opened, fix_by, is_open))
-            plans = payload["plans"]
-            if not isinstance(plans, list):
-                raise ValidationError("plans must be a list")
+                    rel = rel_objs[ref[0]]
+                    validate_version(rel[0], ref[1])
+                    entry = (rel[0], rel[1], ref[1])
+                parsed_exposures.append((dep_ids[di], adv_ids[ai], entry[0],
+                                         entry[1], entry[2], opened, fix_by,
+                                         is_open))
             parsed_plans = []
             plan_days = set()
-            for p in plans:
-                if not isinstance(p, list) or len(p) != 3:
-                    raise ValidationError("invalid plan")
-                day = validate_day(p[0])
-                if day in plan_days:
-                    raise ValidationError("duplicate plan day")
+            for p in payload["plans"]:
+                day, slots, uidx = p
                 plan_days.add(day)
-                slots = validate_int_range(p[1], 0, 1000)
-                parsed_ups = []
-                for u in p[2]:
-                    if not isinstance(u, list) or len(u) != 2:
-                        raise ValidationError("invalid upgrade")
-                    di, ri = u
-                    if type(di) is not int or not (0 <= di < ndep):
-                        raise ValidationError("unknown upgrade deployment")
-                    if type(ri) is not int or not (0 <= ri < nrel):
-                        raise ValidationError("invalid upgrade release")
+                ups = []
+                for di, ri in uidx:
                     rel = rel_objs[ri]
-                    parsed_ups.append([dep_ids[di], rel[0], rel[1], rel[2]])
-                parsed_plans.append((day, slots, parsed_ups))
-            freezes = payload["freezes"]
-            if not isinstance(freezes, list):
-                raise ValidationError("freezes must be a list")
-            parsed_freezes = []
-            for fz in freezes:
-                if not isinstance(fz, list) or len(fz) != 4:
-                    raise ValidationError("invalid freeze")
-                di, frm, until, day = fz
-                frm = validate_day(frm)
-                until = validate_day(until)
-                day = validate_day(day)
-                if until < frm:
-                    raise ValidationError("invalid freeze")
-                parsed_freezes.append((dep_ids[di], frm, until, day))
+                    ups.append([dep_ids[di], rel[0], rel[1], rel_ver[ri]])
+                parsed_plans.append((day, slots, ups))
+            parsed_freezes = [(dep_ids[f[0]], f[1], f[2], f[3])
+                              for f in payload["freezes"]]
             idems = payload["idempotency"]
-            if not isinstance(idems, list):
-                raise ValidationError("idempotency must be a list")
-            parsed_idems = [(c, k, pth, "h:" + bh, st, rz)
-                            for c, k, pth, bh, st, rz in idems]
+            scan_did_by_sid = {i + 1: sc[0] for i, sc in enumerate(parsed_scans)}
+            parsed_idems = []
+            idem_keys = set()
+            for item in idems:
+                typ = item[0]
+                if typ == "s":
+                    _, kid, bh16, sid, crit, wins = item
+                    caller = "role:scanner"
+                    path = "/deployments/%s/scans" % scan_did_by_sid[sid]
+                    status = 200
+                    resp = "@R|S|%d|%d|%s" % (sid, crit, wins)
+                elif typ == "r":
+                    _, kid, bh16, idx = item
+                    caller = "role:feed"
+                    path = "/releases"
+                    status = 201
+                    resp = "@R|R|%d" % idx
+                elif typ == "a":
+                    _, kid, bh16, aid = item
+                    caller = "role:feed"
+                    path = "/advisories"
+                    status = 201
+                    resp = "@R|A|" + aid
+                elif typ == "x":
+                    _, kid, bh16, aid, day = item
+                    caller = "role:feed"
+                    path = "/advisories/%s/exploited" % aid
+                    status = 200
+                    resp = "@R|X|%s|%d" % (aid, day)
+                elif typ == "p":
+                    _, kid, bh16, day = item
+                    caller = "role:ops"
+                    path = "/plans"
+                    status = 201
+                    resp = "@R|P|%d" % day
+                elif typ == "g":
+                    _, caller, kid, path, bh16, status, resp = item
+                else:
+                    raise ValidationError("invalid idempotency record")
+                if (caller, kid) in idem_keys:
+                    raise ValidationError("duplicate idempotency key")
+                idem_keys.add((caller, kid))
+                parsed_idems.append((caller, kid, path, "s:" + bh16[:16],
+                                     status, resp))
         except ValidationError:
             raise
         except Exception:
             raise ValidationError("invalid export payload")
         return {
             "highest_day": highest_day,
-            "teams": list(team_set),
+            "teams": teams,
             "tokens": parsed_tokens,
             "deployments": parsed_deps,
             "releases": parsed_releases,
@@ -1525,9 +1623,10 @@ class Service:
             key = item["key"]
             if not isinstance(key, str) or not (1 <= len(key) <= 200):
                 raise ValidationError("invalid idempotency key")
-            if (caller, key) in idem_keys:
+            kid = idem_key_id(key)
+            if (caller, kid) in idem_keys:
                 raise ValidationError("duplicate idempotency key")
-            idem_keys.add((caller, key))
+            idem_keys.add((caller, kid))
             bz = item["body_z"]
             rz = item["response_z"]
             if not isinstance(item["path"], str) or not isinstance(bz, str) or not isinstance(rz, str):
@@ -1539,7 +1638,7 @@ class Service:
                 raise ValidationError("invalid idempotency record")
             if type(item["status"]) is not int or not (100 <= item["status"] <= 599):
                 raise ValidationError("invalid idempotency status")
-            parsed_idems.append((caller, key, item["path"], "h:" + hash_body(body_canon), item["status"], rz))
+            parsed_idems.append((caller, kid, item["path"], "h:" + hash_body(body_canon), item["status"], rz))
         return {
             "highest_day": highest_day,
             "teams": list(team_set),
@@ -1744,7 +1843,7 @@ class Service:
             idems = payload["idempotency"]
             if not isinstance(idems, list):
                 raise ValidationError("idempotency must be a list")
-            parsed_idems = [(c, k, pth, "h:" + bh, st, rz)
+            parsed_idems = [(c, idem_key_id(k), pth, "h:" + bh, st, rz)
                             for c, k, pth, bh, st, rz in idems]
         except ValidationError:
             raise
@@ -1785,6 +1884,7 @@ class Service:
                               "advisories", "releases", "deployment_packages",
                               "deployments", "tokens", "teams", "freezes"):
                     c.execute(f"DELETE FROM {table}")
+                c.execute("DELETE FROM sqlite_sequence WHERE name='scans'")
                 c.executemany("INSERT INTO teams(team_id) VALUES(?)",
                               [(tid,) for tid in state["teams"]])
                 c.executemany("INSERT INTO tokens(token, caller, active) VALUES(?, ?, ?)",
@@ -1804,13 +1904,13 @@ class Service:
                 c.executemany("INSERT INTO advisories(advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                               [(aid, eco, pname, dumps(ranges), sev, like, pub, exp)
                                for aid, eco, pname, ranges, sev, like, pub, exp in state["advisories"]])
-                c.executemany("INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
-                              [(did, day,
+                c.executemany("INSERT INTO scans(id, deployment_id, day, packages) VALUES(?, ?, ?, ?)",
+                              [(i + 1, did, day,
                                 encode_ref_packages(pkgs) if pkgs and (
                                     type(pkgs[0]) is int or
                                     (isinstance(pkgs[0], list) and len(pkgs[0]) == 2))
                                 else encode_scan_packages(pkgs))
-                               for did, day, pkgs in state["scans"]])
+                               for i, (did, day, pkgs) in enumerate(state["scans"])])
                 c.executemany("INSERT INTO changes(deployment_id, day, criticality, windows) VALUES(?, ?, ?, ?)",
                               [(did, day, crit, None if wins is None else dumps(wins))
                                for did, day, crit, wins in state["changes"]])
@@ -1843,19 +1943,25 @@ class Service:
         return val
 
     def idem_lookup(self, caller, key, path, body_canon):
+        kid = idem_key_id(key)
         row = self.conn.execute(
             "SELECT path, body_z, status, response_z FROM idempotency WHERE caller=? AND key=?",
-            (caller, key)).fetchone()
+            (caller, kid)).fetchone()
         if row is None:
             return None
         rpath, bz, status, rz = row
         if bz.startswith("h:"):
             same = rpath == path and bz == "h:" + hash_body(body_canon)
+        elif bz.startswith("s:"):
+            same = rpath == path and bz[2:] == hash_body(body_canon)[:16]
         else:
             rbody = zlib.decompress(base64.b64decode(bz.encode("ascii"))).decode("utf-8")
             same = rpath == path and rbody == body_canon
         if same:
-            response = zlib.decompress(base64.b64decode(rz.encode("ascii"))).decode("utf-8")
+            if rz.startswith("@R|"):
+                response = self._replay_recipe(rz[3:])
+            else:
+                response = zlib.decompress(base64.b64decode(rz.encode("ascii"))).decode("utf-8")
             return (status, response)
         return (409, error_text("idempotency_key_reuse", "idempotency key reused"))
 
@@ -1878,7 +1984,12 @@ class Service:
                 self.export_cache = None
                 return 409, text
             try:
-                status, obj, day_accepted = action()
+                res = action()
+                if len(res) == 4:
+                    status, obj, day_accepted, recipe = res
+                else:
+                    status, obj, day_accepted = res
+                    recipe = None
             except ApiError as exc:
                 text = error_text(exc.code, exc.message)
                 if exc.status not in (401, 403):
@@ -1889,7 +2000,7 @@ class Service:
                     c.execute("ROLLBACK")
                 return exc.status, text
             text = dumps(obj)
-            self.store_idem(caller, key, path, body_canon, status, text)
+            self.store_idem(caller, key, path, body_canon, status, text, recipe)
             if day_accepted is not None:
                 self.set_highest_day(day_accepted)
             c.execute("COMMIT")
@@ -1900,13 +2011,17 @@ class Service:
             self._load_caches()
             raise
 
-    def store_idem(self, caller, key, path, body_canon, status, response):
-        rz = base64.b64encode(zlib.compress(response.encode("utf-8"), 6)).decode("ascii")
+    def store_idem(self, caller, key, path, body_canon, status, response, recipe=None):
+        if recipe is not None:
+            rz = "@R|" + recipe
+        else:
+            rz = base64.b64encode(zlib.compress(response.encode("utf-8"), 6)).decode("ascii")
         bh = "h:" + hash_body(body_canon)
+        kid = idem_key_id(key)
         self.conn.execute(
             "INSERT OR REPLACE INTO idempotency(caller, key, path, body, status, response, body_z, response_z) VALUES(?, ?, ?, '', ?, '', ?, ?)",
-            (caller, key, path, status, bh, rz))
-        self.idem_rows[(caller, key)] = [caller, key, path, bh[2:], status, rz]
+            (caller, kid, path, status, bh, rz))
+        self._put_idem_row((caller, kid), [caller, kid, path, bh[2:], status, rz])
 
     def do_tokens(self, caller, headers, read_body):
         body = self.read_json(read_body)
@@ -1991,8 +2106,9 @@ class Service:
             bisect.insort(self.pkg_releases.setdefault((eco, package), []), (vk, idx))
             self.pkg_plan_cache.pop((eco, package), None)
             self.mask_cache.pop((eco, package), None)
-            return 201, {"release": {"ecosystem": eco, "package": package,
-                                     "version": version, "day": day}}, day
+            return (201, {"release": {"ecosystem": eco, "package": package,
+                                      "version": version, "day": day}}, day,
+                    "R|%d" % idx)
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
 
@@ -2068,15 +2184,15 @@ class Service:
                         "INSERT INTO exposures(deployment_id, advisory_id, version, opened_day, fix_by, open) VALUES(?, ?, ?, ?, ?, 1)",
                         (did, advisory_id, ver, day, fix))
                     eid = cur.lastrowid
-                    self.exp_rows[eid] = [self.dep_index[did], a_idx,
-                                          self._rel_ref(eco, package, ver), day, fix, 1]
+                    self._put_exp_row(eid, [self.dep_index[did], a_idx,
+                                            self._rel_ref(eco, package, ver), day, fix, 1])
                     self.dep_open.setdefault(did, {})[advisory_id] = [
                         eid, eco, package, ver, day, fix]
                     self.dep_pairs.setdefault(did, {}).setdefault(pkey, {})[advisory_id] = fix
                     self._row_add((did, advisory_id, eco, package, ver, day, fix,
                                    self.team_of_dep[did]))
                     self.summary_cache = None
-            return 201, {"advisory": adv}, day
+            return 201, {"advisory": adv}, day, "A|" + advisory_id
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
 
@@ -2102,7 +2218,8 @@ class Service:
                 advisory_id, adv["ecosystem"], adv["package"], adv["ranges"],
                 adv["severity"], adv["likelihood"], adv["published_day"], day]
             self.summary_cache = None
-            return 200, {"advisory": self.advisory_obj_cached(advisory_id)}, day
+            return (200, {"advisory": self.advisory_obj_cached(advisory_id)}, day,
+                    "X|%s|%d" % (advisory_id, day))
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
 
@@ -2171,9 +2288,16 @@ class Service:
             entries = [[eco, pname, parsed[(eco, pname)]]
                        for eco, pname in sorted(parsed)]
             refs = [self._rel_ref(eco, pname, ver) for eco, pname, ver in entries]
-            self.conn.execute("INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
-                              (deployment_id, day, encode_ref_packages(refs)))
-            self.scan_rows.append([didx, day, refs])
+            cur = self.conn.execute("INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
+                                    (deployment_id, day, encode_ref_packages(refs)))
+            sid = cur.lastrowid
+            self.scan_by_id[sid] = (deployment_id, day, refs)
+            row = [didx, day, refs]
+            self.scan_rows.append(row)
+            if self.frag_clean:
+                prev = self._scan_prev_refs.get(didx)
+                self.scan_str.append(dumps(self._scan_delta_row(row, prev)))
+                self._scan_prev_refs[didx] = refs
             if not same:
                 self.conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?", (deployment_id,))
                 self.conn.executemany(
@@ -2194,7 +2318,10 @@ class Service:
                 self.refresh_exposures(deployment_id, day)
             self.conn.execute("UPDATE deployments SET last_scan_day=? WHERE deployment_id=?", (day, deployment_id))
             self.dep_last_scan[deployment_id] = day
-            return 200, {"deployment": self.deployment_record(deployment_id)}, day
+            info = self.dep_info[deployment_id]
+            recipe = "S|%d|%d|%s" % (sid, info[0], ",".join(str(w) for w in info[2]))
+            return (200, {"deployment": self.deployment_record(deployment_id)},
+                    day, recipe)
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
 
@@ -2230,9 +2357,9 @@ class Service:
                             "UPDATE exposures SET version=? WHERE id=?",
                             (aver, eid))
                         dop[aid] = [eid, aeco, apkg, aver, opened, fix_by]
-                        self.exp_rows[eid] = [didx, adv_index[aid],
-                                              self._rel_ref(aeco, apkg, aver),
-                                              opened, fix_by, 1]
+                        self._put_exp_row(eid, [didx, adv_index[aid],
+                                                self._rel_ref(aeco, apkg, aver),
+                                                opened, fix_by, 1])
                         new_row = (deployment_id, aid, aeco, apkg, aver, opened, fix_by, team)
                         self._row_add(new_row)
                         if pmap is not None:
@@ -2253,9 +2380,9 @@ class Service:
                 else:
                     self._row_remove(old_row)
                     self.conn.execute("UPDATE exposures SET open=0 WHERE id=?", (eid,))
-                    self.exp_rows[eid] = [didx, adv_index[aid],
-                                          self._rel_ref(eco, pkg, ver),
-                                          opened, fix_by, 0]
+                    self._put_exp_row(eid, [didx, adv_index[aid],
+                                            self._rel_ref(eco, pkg, ver),
+                                            opened, fix_by, 0])
                     del dop[aid]
                     if pmap is not None:
                         amap = pmap.get(pkey)
@@ -2282,8 +2409,8 @@ class Service:
                 dop[aid] = [eid, eco, pkg, ver, day, new_fix]
                 pmap.setdefault((eco, pkg), {})[aid] = new_fix
                 self._row_add((deployment_id, aid, eco, pkg, ver, day, new_fix, team))
-                self.exp_rows[eid] = [didx, adv_index[aid],
-                                      self._rel_ref(eco, pkg, ver), day, new_fix, 1]
+                self._put_exp_row(eid, [didx, adv_index[aid],
+                                        self._rel_ref(eco, pkg, ver), day, new_fix, 1])
             changed = True
         if changed:
             self.summary_cache = None
@@ -2484,8 +2611,10 @@ class Service:
                 ri = self.release_index[(eco, pname, parse_version_key(eco, ver))]
                 uidx.append([self.dep_index[did], ri])
             self.plan_rows.append([day, slots, uidx])
+            self.plan_by_day[day] = (slots, uidx)
             self.plan_days.add(day)
-            return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}, day
+            return (201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}},
+                    day, "P|%d" % day)
 
         return self.run_idempotent(caller, path, key, body_canon, day, action)
 
