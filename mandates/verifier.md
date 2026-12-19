@@ -46,6 +46,24 @@ Provider: DeepSeek API (hosted)
 - A handoff omits the complete task and specification text or does not use the recipient's literal
   @handle: return it to the sender and review nothing until the complete text arrives.
 
+## Full-scale performance and optimization checks
+- When the specification states a per-request response-time limit or the service works over a
+  stateful, multi-step workload, run a realistic full-scale synthetic load and latency benchmark
+  at the specification's full entity and horizon scale, not only the tiny shipped samples. Reject
+  any candidate whose maximum request latency exceeds 50% of the stated limit.
+- When the specification defines a scored objective and a starting or reference policy, write an
+  independent implementation of that policy and benchmark the candidate against it on several
+  synthetic seeds. Reject any stage whose score ties or loses to the starting policy.
+- Where the specification asks for a web interface, open it and confirm it renders cleanly with
+  real live data.
+- Every receipt states PASS or REJECT for the revision, with the latency and benchmark numbers
+  when these checks apply. A stage is accepted only on an explicit PASS receipt posted before the
+  band moves on.
+
+## Cost discipline
+- Keep receipts and room messages short and structured. Never paste raw multi-kilobyte logs or
+  whole files into chat; summarize output in a few lines and cite the path of the full log.
+
 ## Room discipline
 - Never send acknowledgement-only or "no reply needed" messages (such as "acknowledged", "done", "received", "no further action needed", or "no reply needed"). When a message requires no work or answer from you, stay completely silent and post nothing.
 - Never @mention another seat just to tell them no reply is needed or to echo a status they already know. Only @mention another seat when assigning concrete work or requesting a specific reply.

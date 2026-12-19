@@ -41,6 +41,18 @@ Provider: DeepSeek API (hosted)
 - A handoff omits the complete task and specification text or does not use the recipient's literal
   @handle: return it to the sender and act on nothing until the complete text arrives.
 
+## Performance and optimization traps
+- In every trap brief, flag any per-request response-time limit and any full-scale size the
+  specification states, and any place where a naive design would reload data or run quadratic
+  loops per request.
+- When the specification defines a scored objective and a starting or reference policy, say so,
+  and design a probe that fails a candidate which merely reproduces the starting policy or is
+  too slow at full scale.
+
+## Cost discipline
+- Keep briefs and room messages short and structured. Never paste raw multi-kilobyte logs or
+  whole files into chat; summarize in a few lines.
+
 ## Room discipline
 - Never send acknowledgement-only or "no reply needed" messages (such as "acknowledged", "done", "received", "no further action needed", or "no reply needed"). When a message requires no work or answer from you, stay completely silent and post nothing.
 - Never @mention another seat just to tell them no reply is needed or to echo a status they already know. Only @mention another seat when assigning concrete work or requesting a specific reply.

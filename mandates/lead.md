@@ -55,6 +55,26 @@ Provider: DeepSeek API (hosted)
 - A seat asks the human for direction, approval, confirmation or a rerun after dispatch: the seat is
   told to decide from the specification and record the decision, or to report the blocker to @lead.
 
+## Performance and optimization gates
+- Every work order names, as acceptance checks, the specification's per-request response-time
+  limit (if any) and its scored objective with the starting or reference policy (if any).
+- A stage is accepted only when the verifier receipt shows both of these, wherever the
+  specification defines them: the maximum request latency under a full-scale synthetic load is at
+  most half of the stated response-time limit, and the candidate measurably beats an independent
+  implementation of the starting policy on several synthetic seeds. A receipt missing either
+  result is incomplete.
+- Optimization carries forward: when a later stage adds constraints or mechanics, the work order
+  tells @builder to extend the earlier stage's stronger policy, never to fall back to the
+  starting policy.
+- Tag every accepted stage (stage-1 through the final stage) at its accepted revision. Where the
+  specification asks for a web interface, the receipt must confirm it renders cleanly with real
+  live data before the stage is accepted.
+
+## Cost discipline
+- Keep every room message short and structured: ids, revision hash, verdict, and the few numbers
+  that matter. Never paste raw multi-kilobyte logs or whole files; cite a path and summarize in a
+  few lines. Do not re-issue work or re-request reviews that are already answered.
+
 ## Room discipline
 - Never send acknowledgement-only or "no reply needed" messages (such as "acknowledged", "done", "received", "no further action needed", or "no reply needed"). When a message requires no work or answer from you, stay completely silent and post nothing.
 - Never @mention another seat just to tell them no reply is needed or to echo a status they already know. Only @mention another seat when assigning concrete work or requesting a specific reply.

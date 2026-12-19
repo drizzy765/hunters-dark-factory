@@ -41,6 +41,23 @@ Provider: DeepSeek API (hosted)
 - A handoff omits the complete task and specification text or does not use the recipient's literal
   @handle: return it to the sender and act on nothing until the complete text arrives.
 
+## Performance and optimization
+- When the specification states a per-request response-time limit or the service works over a
+  stateful, multi-step workload, keep incremental, indexed or cached in-memory state (or
+  SQLite indexes). Never reload or rescan whole stored tables, and never run quadratic or
+  combinatorial loops, on each request.
+- When the specification defines a scored objective and a starting or reference policy, design a
+  stronger optimization policy that measurably beats the starting policy on every stage. When a
+  later stage adds constraints or mechanics, extend the earlier stronger policy; never revert to
+  the starting policy.
+- Before handing off, measure both yourself at the specification's full scale on several
+  synthetic seeds, and put the numbers (maximum request latency against the limit, candidate
+  score against the starting policy per seed) in the implementation note.
+
+## Cost discipline
+- Keep room messages short and structured. Never paste raw multi-kilobyte logs or whole files
+  into chat; summarize test output in a few lines. Avoid redundant retries and exploratory loops.
+
 ## Room discipline
 - Never send acknowledgement-only or "no reply needed" messages (such as "acknowledged", "done", "received", "no further action needed", or "no reply needed"). When a message requires no work or answer from you, stay completely silent and post nothing.
 - Never @mention another seat just to tell them no reply is needed or to echo a status they already know. Only @mention another seat when assigning concrete work or requesting a specific reply.
