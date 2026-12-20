@@ -58,3 +58,30 @@
   only stage-3/app.py + stage-3/RUN.md, stage-1/2 unchanged, no credentials.
 - **Carried forward:** `stage-3/` files copied to `stage-4/` as the starting point for
   stage 4. `stage-3/` is frozen from this point.
+
+## Stage 4 — Amendments, withdrawals, late scans, known reads, accepted risk, stage-3 import
+
+- **Released revision:** `203ff9c1633c6b3ab7be99600147023f4e23542a` (tag `stage-4`)
+- **Released folder:** `stage-4/` (`app.py`, `RUN.md`, `Dockerfile`)
+- **Ledger rows:** S4-01..S4-19 and regression S1-01..S1-45, S2-01..S2-30, S3-01..S3-17
+  all accepted against `203ff9c` (WO-4-2 repair of `e02c63c`).
+- **Verifier receipt:** PASS, failing rows none
+  (`factory/verifier-stage4/artifacts/receipt-203ff9c.md`). C1 build/start/health +
+  Playwright dashboard with live stage-4 data (risk 270, 1 exposure, 0 external requests,
+  0 console errors); C2 isolated harness stages 1-4 pass, claimed 4; C3 verifier probes
+  150/150 (stage-1 63, stage-2 33, stage-3 20, stage-4 34 incl. tamper probes), scout
+  probes 33/33, tampered stage-2/3/4 exports and cached idempotency payloads rejected 422
+  with state unchanged; C4 four full-scale runs 0 errors, 15,653 req/run, max normal
+  0.4258/0.2631/0.3183 s repeated + 0.3284 s fresh container (gate 0.5 s), max
+  reset/import 2.078/2.793/1.955/2.162 s (gate 5 s); C5 stage-4 policy strictly beats
+  independent S4-19 starting policy on seeds 1-4 (1,457,255/1,517,145;
+  3,291,860/3,429,995; 2,923,175/3,001,240; 2,821,305/3,070,240), stage-3 and stage-2
+  benchmarks PASS; C6 scope only stage-4/app.py, stage-1/2/3 unchanged, credential scan
+  clean, stage-4 round-trip and genuine stage-3 fixture import/replay PASS.
+- **Repair history:** `e02c63c` REJECTED on S1-41/S4-18 (tampered export accepted due to
+  non-strict zlib decode; `zlib.decompress` ignored trailing bytes) and C4 latency on a
+  loaded host (0.717/0.797 s normal). WO-4-2 (`203ff9c`, stage-4/app.py only) added strict
+  zlib/base64 validation for all export and cached-idempotency payloads and read/scan
+  response caching; quiet-host C4 re-measurement passed.
+- **Final stage:** stage 4 is the last stage of the Exposure run-2 chain; all requirement
+  rows accepted, no blockers.
