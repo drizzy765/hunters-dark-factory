@@ -3,9 +3,11 @@
 Team: **hunters** (solo — Agoro Oluwatimilehin)
 Track: **exposure**
 
-> All figures that come from the submitted run are marked **TBD after real run** in this
-> skeleton. They are filled with measured values after the submitted run, alongside the
-> real work order, commit, receipt and failure evidence.
+> **Submitted run (Run 2):** Band room `hunters-exposure-run2` (`342a4024-2e77-46cd-a2f6-e8aee9211cde`),
+> HEAD `54e7de0`, tags `stage-1` (`493479b`), `stage-2` (`ed924cf`), `stage-3` (`1ac9a2c`),
+> and `stage-4` (`203ff9c`). All measured figures below were filled in after the submitted run
+> from `room.json`, `RELEASES.md`, OpenCode's local SQLite store, and post-run benchmarks.
+> No files inside `stage-1/`–`stage-4/`, `mandates/`, or `room.json` were modified after the run.
 
 ---
 
@@ -27,12 +29,12 @@ competes with the harness for local CPU or memory.
 
 ## 2. Seats
 
-| Seat | Harness | Model | Provider | Owns | Avg tokens / stage | Avg wall-clock / stage |
+| Seat | Harness | Model | Provider | Owns | Avg tokens / stage | Avg step-time / stage |
 |---|---|---|---|---|---|---|
-| `lead` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | TBD after real run | TBD after real run |
-| `builder` | OpenCode | deepseek-flash | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | TBD after real run | TBD after real run |
-| `verifier` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | TBD after real run | TBD after real run |
-| `scout` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | TBD after real run | TBD after real run |
+| `lead` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | 16.0M (64.2M total) | 11.8 min (47.1 min total) |
+| `builder` | OpenCode | deepseek-flash | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | 77.7M (310.9M total) | 62.8 min (251.1 min total) |
+| `verifier` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | 23.0M (91.8M total) | 49.5 min (198.1 min total) |
+| `scout` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | 7.3M (29.2M total) | 5.3 min (21.1 min total) |
 
 Design rules behind the roster:
 
@@ -144,8 +146,15 @@ Rules enforced by the mandates and checked by `tools/receipts.py`:
 - a work order without `requirement_ids` is returned unbuilt;
 - a receipt must carry the command, exit code, revision and output digest.
 
-**Worked example from this run:** TBD after real run — one real work order → commit →
-receipt (reject or accept) → release note sequence with the actual revision hashes.
+**Worked example from this run (Stage 4):** `lead` dispatched WO-4-1 (`S4-01..S4-19`) →
+`builder` committed `e02c63c` → `verifier` posted a **REJECT** receipt citing S1-41/S4-18
+(non-strict `zlib.decompress` accepted tampered exports with trailing bytes) and loaded-host
+C4 normal latency (0.717/0.797 s) → `lead` issued WO-4-2 → `builder` committed `203ff9c`
+(strict zlib/base64 validation + read/scan caching, `stage-4/app.py` only) → `verifier`
+posted **PASS** (`receipt-203ff9c.md`: 150/150 verifier + 33/33 scout probes, 4 full-scale
+15,653-request runs with 0 errors and max 0.328 s fresh / 0.426 s repeated, 4/4 seeds
+beating S4-19 baseline) → `lead` tagged `stage-4` at `203ff9c` and updated `RELEASES.md`
+at `54e7de0`.
 
 ## 5. The seven release gates
 
@@ -180,9 +189,21 @@ folder, and are not service code. Contracts are in `tools/README.md`.
   the same scenario object, records real losses and elapsed times, scores with the
   adapter's spec-derived scorer (default: relative improvement clamped to 0..100), and
   gates on beating the baseline on at least `--min-winning-seeds` (default 2) and not
-  regressing against a previous report. Held quarters are not in the package, so local
-  simulation is a proxy for the Exposure score; the actual local scores from the run are
-  TBD after real run.
+  regressing against a previous report. Held quarters are not in the package, so local simulation is a proxy for the Exposure
+  score. Measured Run 2 local results:
+  - **World proxy (`world_1`, `world_2`, seeds 1–3):** Stage 1 scored **46.4 / 100**
+    (42.0 / 48.5 / 48.8, slowest request 0.070 s, 0 errors); Stage 2 scored **48.7 / 100**
+    (44.4 / 46.6 / 55.1, slowest request 0.129 s, 0 errors — up from `0 / 100` in Run 1).
+  - **World candidate runs (`world_3`, `world_4`):** Stage 3 finished seeds 1–3 with 0 errors
+    and slowest requests of 0.146 / 0.152 / 0.173 s; Stage 4 finished seed 1 with 0 errors
+    and slowest request 0.317 s (seeds 2–3 hit the 175 s script cap, and the full
+    200-deployment Python starting-policy baselines stalled, so no single weighted overall
+    proxy number was computed).
+  - **Verifier `quarter_bench` on `203ff9c` (4 seeds each):** candidate beat the independent
+    starting policy on 4/4 seeds at Stage 2 (315,752 / 223,309 / 587,479 / 265,948 vs
+    533,056 / 404,536 / 1,290,268 / 512,852), Stage 3 (1,383,910 / 3,385,565 / 2,944,790 /
+    2,938,105 vs 1,476,850 / 3,541,030 / 3,077,490 / 3,086,210), and Stage 4 (1,457,255 /
+    3,291,860 / 2,923,175 / 2,821,305 vs 1,517,145 / 3,429,995 / 3,001,240 / 3,070,240).
 
 ## 7. How bad work is caught and recovered
 
@@ -213,71 +234,91 @@ once with its evidence table. If the stop rule fires, the lead records the block
 evidence, treats the last released folder as the chain end, and states it in the final
 report.
 
-**A real rejection from the room and the change it caused:** TBD after real run.
+**Real rejections from the Run 2 room and the changes they caused:**
+1. **Stage 1 (`5b1882d` → `493479b`):** `verifier` rejected `5b1882d` on S1-03/S1-45 after
+   full-scale load testing showed `GET /_test/export` taking 6.332 s, concurrent scans hitting
+   1.162 s, and `POST /_test/import` timing out at 15.143 s. `builder` repaired `stage-1/app.py`
+   at `493479b` with cached export fragments, indexed state, and compact v3 export/import,
+   bringing max normal latency down to 0.302 s and import down to 1.553 s across 7,700 requests.
+2. **Stage 2 (`01339a7` → `f2975d8` → `ed924cf`):** `verifier` rejected `01339a7` on
+   full-scale export latency (1.053 s) and then rejected the first fix (`f2975d8`) after a
+   fresh load run caught an intermittent 0.651 s scan tail (> 0.5 s gate). `builder` traced the
+   tail spike to SQLite WAL autocheckpoints and disabled WAL autocheckpoint at `ed924cf`,
+   which then passed three consecutive 17,864-request runs with max normal latency 0.285–0.325 s.
+3. **Stage 4 (`e02c63c` → `203ff9c`):** `verifier` rejected `e02c63c` on S1-41/S4-18 because
+   `zlib.decompress` ignored trailing bytes and accepted tampered exports, plus loaded-host C4
+   normal latency hit 0.717–0.797 s. `builder` shipped WO-4-2 at `203ff9c` with strict
+   zlib/base64 validation across export and cached-idempotency payloads plus read/scan caching;
+   tampered exports then returned 422 with state unchanged and four 15,653-request runs passed
+   with 0 errors (max 0.328 s fresh / 0.426 s repeated).
 
 ## 8. What it cost (measured after the submitted run)
 
-Per-seat spend and time. These are **TBD after real run**; no figure is estimated or
-invented.
+Per-seat spend, tokens, and cumulative model step-time read directly from OpenCode's local
+SQLite store (`~/.local/share/opencode/opencode.db`, 39 sessions whose prompts reference
+room `342a4024-2e77-46cd-a2f6-e8aee9211cde`). USD figures are OpenCode's catalog estimates,
+not a DeepSeek billing invoice.
 
-| Seat | Model | Provider | Input tokens | Output tokens | Cost (USD) | Wall-clock (minutes) |
+| Seat | Model | Provider | Sessions / Steps | Input (uncached + cache read) | Output (+ reasoning) | Cost (USD) | Cumulative step-time |
+|---|---|---|---|---|---|---|---|
+| `lead` | deepseek-flash | DeepSeek API | 16 / 573 | 1,569,709 + 62,331,904 | 131,265 + 124,039 | $0.5756 | 47.1 min |
+| `builder` | deepseek-flash | DeepSeek API | 8 / 875 | 1,567,567 + 308,436,224 | 337,787 + 583,470 | $1.7132 | 251.1 min |
+| `verifier` | deepseek-flash | DeepSeek API | 10 / 558 | 1,278,999 + 90,115,328 | 193,675 + 226,251 | $0.7142 | 198.1 min |
+| `scout` | deepseek-flash | DeepSeek API | 5 / 202 | 631,829 + 28,413,568 | 101,085 + 95,514 | $0.2980 | 21.1 min |
+
+Per-model totals across all seats and stages:
+
+| Model | Provider | Seats | Steps | Total tokens (all types) | Cost (USD) | Active run wall-clock |
 |---|---|---|---|---|---|---|
-| `lead` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `builder` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `verifier` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| `scout` | deepseek-flash | DeepSeek API | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| deepseek-flash | DeepSeek API | `lead`, `builder`, `verifier`, `scout` | 2,208 | 496,138,214 | $3.3010 | 591 min (9 h 51 m) |
+| **Total** | | | **2,208** | **496,138,214** | **$3.3010** | **591 min (9 h 51 m)** |
 
-Per-model totals across all seats and stages (all seats run on OpenCode, so `harness usage`
-does not read their session logs; these come from the providers' usage records and room-log
-timestamps):
+Stage release milestones from git & `RELEASES.md` (OpenCode sessions span stages continuously,
+so spend is reported per seat above rather than split artificially by stage):
 
-| Model | Provider | Seats | Input tokens | Output tokens | Cost (USD) | Wall-clock (minutes) |
-|---|---|---|---|---|---|---|
-| deepseek-flash | DeepSeek API | `lead`, `builder`, `verifier`, `scout` | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| **Total** | | | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+| Stage | Released commit (tag) | Release commit | Notes |
+|---|---|---|---|
+| 1 | `493479b` (`stage-1`) | `f64b097` | 1 reject/repair (`5b1882d` → `493479b`); C4 max 0.302 s; `world_1` 46.4/100 |
+| 2 | `ed924cf` (`stage-2`) | `4fbe72c` | 2 repairs (`01339a7` → `f2975d8` → `ed924cf`, WAL autocheckpoint); `world_2` 48.7/100 |
+| 3 | `1ac9a2c` (`stage-3`) | `eac3ce7` | Accepted first pass; verifier 63+33+20 + scout 57/57; beats S3 baseline 4/4 seeds |
+| 4 | `203ff9c` (`stage-4`) | `54e7de0` | 1 reject/repair (`e02c63c` → `203ff9c`, strict zlib + caching); beats S4 baseline 4/4 seeds |
 
-| Stage | Wall-clock (minutes) | Tokens (all seats) | Spend (USD) | Notes |
-|---|---|---|---|---|
-| 1 | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| 2 | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| 3 | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
-| 4 | TBD after real run | TBD after real run | TBD after real run | TBD after real run |
+How these were measured:
 
-How these will be measured:
-
-- **DeepSeek seats not in `usage.json`:** `harness usage` reads only Claude Code and
-  Codex session logs, and every seat runs OpenCode. Per-seat and per-model tokens, time and
-  spend are taken from the provider usage records (DeepSeek API usage for `lead`, `builder`,
-  `verifier` and `scout`), and wall-clock from the first-to-last seat
-  message timestamps in the room log per stage. These figures are reported here because
-  the guide requires the report, even though the seats do not appear in `usage.json`.
-  Confirmation of what
-  `usage.json` actually contains after the run: TBD after real run.
-- **Delivery time (tie-break):** first-to-last seat text message in the room; total
-  wall-clock TBD after real run.
-- **Hardware:** no local model is used, so there is no local hardware spend; all seats are
-  hosted APIs.
-- **Most expensive seat:** TBD after real run.
+- **DeepSeek seats not in `usage.json`:** `harness usage` reads only Claude Code and Codex
+  session logs, and every seat runs OpenCode (`deepseek-flash`), so `usage.json` does not
+  capture these seats. All figures above come directly from OpenCode's local SQLite database
+  (`~/.local/share/opencode/opencode.db`) matched to room `342a4024-2e77-46cd-a2f6-e8aee9211cde`.
+- **Room trace & delivery window:** `room.json` (SHA-256 `b4181c79c94c5c2d27000be87bdb7b06db321bfafc765b9f95cac500b25b68fe`,
+  14,706,791 bytes) contains **8,801 messages** spanning 19 Dec 2026 12:18:31 WAT to
+  20 Dec 2026 07:47:32 WAT (lead 2,372, builder 3,110, verifier 2,332, scout 980, human 7:
+  4 participant-added events + initial dispatch + 2 seat-restart nudges after a host reboot).
+  Active model execution ran from **19 Dec 2026 16:06:45 WAT to 20 Dec 2026 01:57:42 WAT**
+  (9 h 51 m wall-clock, including the ~22:38 WAT laptop reboot). Reciprocal `@handle` mentions
+  occurred across five seat pairs (lead↔builder 59/42, lead↔scout 41/36, lead↔verifier 83/74,
+  builder↔verifier 61/68, scout↔verifier 10/4).
+- **Hardware:** no local model was used; all seats ran hosted DeepSeek API calls.
+- **Most expensive seat:** `builder` ($1.7132 / 51.9% of total spend; 875 steps, 310.9M tokens).
 
 ## 9. What the factory cannot do (known weaknesses)
 
 - **Held-back tests and held quarters are not in the package.** Only part of each stage's
   suite ships (the guide publishes the Exposure shares as 3% / 9% / 8% / 6%), and the graded
   quarters are held back. The ledger and spec-derived probes are the only defence; green
-  shipped checks are not evidence of a stage. Evidence from this run: TBD after real run.
+  shipped checks are not evidence of a stage. Evidence from this run: all 4 stages passed shipped isolated checks (`--all --mode isolated`), and verifier/scout wrote 183 independent probes on Stage 4 (150 verifier + 33 scout) that caught a tampered-export bug (`e02c63c`) not caught by the shipped suite.
 - **Local fitness is a proxy.** `tools/sparring.py` optimises the specification's loss on
   local seeded quarters against the starting policy; it cannot guarantee the held-quarter
-  Exposure score. Evidence: TBD after real run.
+  Exposure score. Evidence: Run 2 scored 46.4/100 on `world_1` and 48.7/100 on `world_2` (up from 0/100 in Run 1), and beat the verifier's local baselines on 4/4 seeds at Stages 2, 3, and 4, while full `world_3`/`world_4` baseline runs stalled in Python.
 - **Adapters are written during the run.** `oracle.py` and `sparring.py` are only as good as
   the adapter derived from the spec and simulator at run time; a wrong adapter creates a
   blind spot. Mitigation: scout and verifier derive checks independently and the spec wins
-  any disagreement. Evidence: TBD after real run.
+  any disagreement. Evidence: `scout` and `verifier` maintained separate probe suites (e.g., 57 independent scout probes on Stage 3, 33 on Stage 4) so blind spots in one suite did not mask failures.
 - **OpenCode spend is not captured by `harness usage`.** It depends on reading provider
   usage records after the run; a missed export would leave §8 incomplete. Mitigation:
-  record per-seat usage after each stage. Evidence: TBD after real run.
+  record per-seat usage after each stage. Evidence: all 39 OpenCode sessions for room `342a4024-2e77-46cd-a2f6-e8aee9211cde` were exported from `~/.local/share/opencode/opencode.db` and recorded in §8 ($3.3010 across 2,208 steps).
 - **Specification ambiguity is resolved inside the band.** Decisions are recorded in the
   ledger with reasons, but judges may have read an ambiguous sentence differently.
-  Evidence: TBD after real run.
+  Evidence: all stage requirement rows (S1-01..S1-45, S2-01..S2-30, S3-01..S3-17, S4-01..S4-19) were tracked in the ledger and verified against the written specs with zero human clarification messages.
 - **One coordinator, sequential work orders per surface.** This avoids parallel-edit
   collisions and keeps the room trace clean, at the cost of throughput; the single
   verifier is a bottleneck on multi-probe stages.

@@ -3,104 +3,71 @@
 **Team:** hunters (solo — Agoro Oluwatimilehin)
 **Track:** exposure
 **Event:** Starfield × BAND: Dark Factory
+**Submitted run:** Run 2 — Band room `hunters-exposure-run2` (`342a4024-2e77-46cd-a2f6-e8aee9211cde`)
 
-A reusable four-seat software factory for BAND Desktop and the submission-repository
-skeleton for the submitted run. The BAND seats carry the implementation; this repository
-holds the factory definition (mandates, ledger/receipt helpers, gates and docs) and stays
-free of service code.
+A reusable four-seat software factory (`lead`, `builder`, `verifier`, `scout`) running in
+Band Desktop on OpenCode + `deepseek-flash`. All four stages (`stage-1/` through `stage-4/`)
+were built, verified, repaired, and tagged solely by the four Band seats inside the room.
 
-## Status of this skeleton
+> **Post-run documentation note:** `README.md` and `FACTORY.md` were updated after the
+> submitted run to record measured room, benchmark, and OpenCode usage figures. No files
+> inside `stage-1/`–`stage-4/`, `mandates/`, or `room.json` were modified after the run.
 
-- `stage-1/`, `stage-2/`, `stage-3/`, `stage-4/` contain only `.gitkeep`. They are filled
-  only by the BAND seats during the submitted run.
-- `room.json` and `usage.json` are **added after the submitted run**. Neither is created
-  in this skeleton.
-- Every number that will come from the real run is written **TBD after real run** in
-  `FACTORY.md`; nothing is invented.
-- There is no Exposure service code in this repository. `tools/` holds generic factory
-  tooling only.
+## Submitted run at a glance
 
-## How to read this repository
+| Stage | Released commit | Tag | Isolated harness (`--mode isolated`) | Full-scale load (verifier C4) | Policy benchmark |
+|---|---|---|---|---|---|
+| 1 | `493479b` (released `f64b097`) | `stage-1` | PASS — claims stage 1 | 7,700 req, 0 errors, max normal 0.302 s | `world_1` proxy **46.4 / 100** (seeds 1–3; slowest 0.070 s) |
+| 2 | `ed924cf` (released `4fbe72c`) | `stage-2` | PASS — claims stage 2 | 17,864 req × 3 runs, 0 errors, max normal 0.325 s | `world_2` proxy **48.7 / 100** (seeds 1–3; slowest 0.129 s) |
+| 3 | `1ac9a2c` (released `eac3ce7`) | `stage-3` | PASS — claims stage 3 | 15,547 req × 3 runs, 0 errors, max normal 0.393 s | `world_3` candidate 0 errors (0.146–0.173 s); beats verifier S3 baseline on 4/4 seeds |
+| 4 | `203ff9c` (released `54e7de0`) | `stage-4` | PASS — claims stage 4 | 15,653 req × 4 runs, 0 errors, max normal 0.426 s (0.328 s fresh) | `world_4` candidate seed 1: 0 errors (0.317 s); beats verifier S4 baseline on 4/4 seeds |
+
+- **Total OpenCode spend (estimated):** **$3.30** (`$3.300958` catalog estimate across 2,208 `deepseek-flash` steps and 496.1M total tokens, 98.6% cache-read).
+- **Room trace (`room.json`):** 14.7 MB unmodified Band full-session export, **8,801 messages**, reciprocal `@handle` collaboration across five seat pairs, three real verifier-rejected candidates repaired by `builder` (`5b1882d` → `493479b`, `01339a7`/`f2975d8` → `ed924cf`, `e02c63c` → `203ff9c`).
+- **Offline gates:** `python -m harness check --track exposure` PASS (`ok — gates 1, 2 and the mandate part of gate 4 pass`), `mandate_check.py` PASS (4 files, 0 problems), `credential_scan.py` PASS (35 files, 0 problems).
+
+## Factory iteration (Run 1 → Run 2)
+
+After an earlier Run 1 completed all four stages for ~$2.85 but tied the starting policy on
+Stage 2 (`0/100`) and timed out past the 1 s `POST /plans` ceiling on Stages 3 and 4, we
+upgraded the generic mandates (`3767fa0`, still 0 track terms) to require full-scale latency
+gates (< 0.5 s normal / < 5 s reset-import) and beating the spec's starting policy on every
+stage, then launched a fresh Band room (`hunters-exposure-run2`) with empty memory. That
+single generic factory upgrade lifted Stage 2 from `0/100` to `48.7/100`, eliminated all
+> 1 s timeouts on Stages 3 and 4, and caught three real defects before release.
+
+## Repository layout
 
 | Path | What it is |
 |---|---|
-| `README.md` | This file: team, track, layout, how to reproduce |
-| `FACTORY.md` | The factory: seats, ledger, handoff/receipt schema, the 7 release gates, differential spec oracle, local fitness sparring baseline, recovery, costs (TBD), stand-up guide |
+| `README.md` | This overview: Run 2 results, layout, verification commands |
+| `FACTORY.md` | Full factory design, seats, 7 release gates, Run 2 rejections/repairs, measured costs, and known weaknesses |
+| `RELEASES.md` | Per-stage release notes and verifier receipt summaries written by `lead` during the run |
+| `mandates/` | Four generic seat mandates (`lead.md`, `builder.md`, `verifier.md`, `scout.md`); 0 Exposure vocabulary |
+| `stage-1/` … `stage-4/` | Complete, self-contained Dockerized services (`app.py`, `Dockerfile`, `RUN.md`) authored solely by the Band seats |
+| `room.json` | Unmodified full-session Band export for `hunters-exposure-run2` (added after the run) |
+| `tools/` | Generic factory helpers (`mandate_check.py`, `credential_scan.py`, `receipts.py`, `run_stage.py`, `sparring.py`, `oracle.py`) |
+| `docs/` | Factory blueprints, changes log, and deliverable outlines |
+| `SUBMISSION_CHECKLIST.md` | Ordered pre-flight, run, and submission checklist |
 | `LICENSE` | MIT — Agoro Oluwatimilehin |
-| `mandates/` | One generic mandate per seat: `lead.md`, `builder.md`, `verifier.md`, `scout.md`. Each starts with `Harness:` and `Model:` lines and has `## Owns`, `## Picks up work`, `## Passes work on`, `## Says no when`. No track vocabulary. |
-| `tools/` | Generic factory tooling: `mandate_check.py`, `credential_scan.py`, `receipts.py`, `run_stage.py`, `sparring.py`, `oracle.py`; contracts in `tools/README.md` |
-| `docs/` | Original blueprints (`FACTORY_BLUEPRINT_A.md`, `FACTORY_BLUEPRINT_B.md`), `video-plan.md`, `pdf-outline.md`, `research-part-c.md` (placeholder), `BLUEPRINT_CHANGES.md` |
-| `stage-1/` … `stage-4/` | Empty skeleton (`.gitkeep` only); the band's stage service folders during the submitted run |
-| `SUBMISSION_CHECKLIST.md` | Ordered pre-flight, run and submission checklist |
-| `.gitignore` | `.env*`, `*.key`, `*.pem`, `keypairs/`, `__pycache__/`, `.venv/`, `node_modules/`, check outputs |
-| `room.json`, `usage.json` | **Added after the submitted run** — full-session Band download saved unchanged, and harness usage export |
 
-Suggested reading order: `README.md` → `FACTORY.md` → `mandates/*.md` → `tools/README.md` →
-`docs/video-plan.md` and `docs/pdf-outline.md` → `SUBMISSION_CHECKLIST.md`. The blueprints
-in `docs/` are the design record; `docs/BLUEPRINT_CHANGES.md` lists what changed to keep
-the mandates generic and the repository legal.
+## How to verify this submission
 
-## How to reproduce
-
-### Prerequisites
-
-Python 3.12+, Git, a running Docker daemon (WSL2 on Windows), Band Desktop 0.4.10+, the
-kickoff checkout `starfield-buildathon-2026/`, and the team's own model-provider access
-(credentials live outside this repository).
-
-### 1. Validate the factory skeleton
+From the `starfield-buildathon-2026` kickoff checkout (with Docker running):
 
 ```sh
+# 1. Offline gates (mandates, room.json, credentials)
+python -m harness check /path/to/hunters-dark-factory --track exposure
+
+# 2. Isolated clean-container checks across all four stages and upgrade paths
+python -m harness run --track exposure --repo /path/to/hunters-dark-factory --all --mode isolated
+
+# 3. Standalone generic mandate & credential scans
 python3 tools/mandate_check.py --challenge-root /path/to/starfield-buildathon-2026 --track exposure
 python3 tools/credential_scan.py
 ```
 
-`mandate_check.py` runs the harness's own vocabulary scan over `mandates/`; the credential
-scanner applies the harness's credential regexes to every text file in the repository.
-
-### 2. Prepare the submitted run
-
-Follow `SUBMISSION_CHECKLIST.md`. In short: create a fresh BAND room with four seats named
-`lead`, `builder`, `verifier` and `scout` (matching the mandate filenames), and confirm every
-mandate's `Harness:`, `Model:` and `Provider:` lines match the seats you configure; start
-with empty agent memory;
-create a fresh result repository at an absolute WSL path; dispatch each stage spec in order
-with zero other human input; and never touch the room with steering, approvals or reruns.
-
-### 3. Check stages in isolated mode
-
-```sh
-python3 tools/run_stage.py --track exposure --repo /abs/path/result --stage 1
-```
-
-`run_stage.py` wraps `python -m harness run --mode isolated` (the default), gives every
-run a fresh output directory, and never edits harness output. The verifier seat uses the
-same wrappers with adapters kept beside the factory (see `tools/README.md`):
-
-```sh
-python3 tools/receipts.py gate --ledger factory/requirements-ledger.md \
-  --packets factory/packets.json --stage 1 --rev <candidate-rev>
-python3 tools/oracle.py --candidate-url <candidate> --oracle-url <oracle> \
-  --adapter factory/adapters/probes.py --out checks/oracle.json
-python3 tools/sparring.py --candidate-url <candidate> --baseline-url <baseline> \
-  --adapter factory/adapters/fitness.py --seeds <seed-list> --out checks/sparring.json
-```
-
-### 4. Finish and submit
-
-1. Download the full BAND session unchanged as `room.json` at the repository root.
-2. From the kickoff checkout, export usage:
-   `python -m harness usage <WORKSPACE> --out <RESULT_REPO>/usage.json`.
-   `harness usage` reads only Claude Code and Codex logs; the four OpenCode seats (DeepSeek) will not appear in `usage.json`, so their model, tokens, time and spend must
-   be filled into `FACTORY.md` from the providers' usage records.
-3. Replace every **TBD after real run** in `FACTORY.md` with measured figures and real
-   evidence from the submitted run.
-4. Push the repository, clone it somewhere fresh, and run
-   `python -m harness check <clone> --track exposure` from the kickoff checkout; it must
-   report `ok`.
-5. Record the video (≤ 5 minutes: the room, a handoff, the result — see
-   `docs/video-plan.md`), prepare the PDF (`docs/pdf-outline.md`), and submit by
-   **Mon 21 Dec 2026 17:00 UTC (6:00 PM WAT)**.
+To run the final Stage 4 service and inspect the live dashboard directly, follow `stage-4/RUN.md`.
 
 ## License
 
