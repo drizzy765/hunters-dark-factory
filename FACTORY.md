@@ -31,10 +31,10 @@ competes with the harness for local CPU or memory.
 
 | Seat | Harness | Model | Provider | Owns | Avg tokens / stage | Avg step-time / stage |
 |---|---|---|---|---|---|---|
-| `lead` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | 16.0M (64.2M total) | 11.8 min (47.1 min total) |
-| `builder` | OpenCode | deepseek-flash | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | 77.7M (310.9M total) | 62.8 min (251.1 min total) |
-| `verifier` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | 23.0M (91.8M total) | 49.5 min (198.1 min total) |
-| `scout` | OpenCode | deepseek-flash | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | 7.3M (29.2M total) | 5.3 min (21.1 min total) |
+| `lead` | OpenCode | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API (hosted) | Intake, requirement ledger, work orders, release decision, final report. Writes no service code. | 16.0M (64.2M total) | 11.8 min (47.1 min total) |
+| `builder` | OpenCode | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API (hosted) | One work order at a time, the commit, the implementation note | 77.7M (310.9M total) | 62.8 min (251.1 min total) |
+| `verifier` | OpenCode | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API (hosted) | Independent verification, spec-derived probes, isolated run, receipt; never edits implementation or history | 23.0M (91.8M total) | 49.5 min (198.1 min total) |
+| `scout` | OpenCode | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API (hosted) | Trap brief, external-standard delta, probe design before code exists | 7.3M (29.2M total) | 5.3 min (21.1 min total) |
 
 Design rules behind the roster:
 
@@ -261,16 +261,16 @@ not a DeepSeek billing invoice.
 
 | Seat | Model | Provider | Sessions / Steps | Input (uncached + cache read) | Output (+ reasoning) | Cost (USD) | Cumulative step-time |
 |---|---|---|---|---|---|---|---|
-| `lead` | deepseek-flash | DeepSeek API | 16 / 573 | 1,569,709 + 62,331,904 | 131,265 + 124,039 | $0.5756 | 47.1 min |
-| `builder` | deepseek-flash | DeepSeek API | 8 / 875 | 1,567,567 + 308,436,224 | 337,787 + 583,470 | $1.7132 | 251.1 min |
-| `verifier` | deepseek-flash | DeepSeek API | 10 / 558 | 1,278,999 + 90,115,328 | 193,675 + 226,251 | $0.7142 | 198.1 min |
-| `scout` | deepseek-flash | DeepSeek API | 5 / 202 | 631,829 + 28,413,568 | 101,085 + 95,514 | $0.2980 | 21.1 min |
+| `lead` | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API | 16 / 573 | 1,569,709 + 62,331,904 | 131,265 + 124,039 | $0.5756 | 47.1 min |
+| `builder` | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API | 8 / 875 | 1,567,567 + 308,436,224 | 337,787 + 583,470 | $1.7132 | 251.1 min |
+| `verifier` | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API | 10 / 558 | 1,278,999 + 90,115,328 | 193,675 + 226,251 | $0.7142 | 198.1 min |
+| `scout` | DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API | 5 / 202 | 631,829 + 28,413,568 | 101,085 + 95,514 | $0.2980 | 21.1 min |
 
 Per-model totals across all seats and stages:
 
 | Model | Provider | Seats | Steps | Total tokens (all types) | Cost (USD) | Active run wall-clock |
 |---|---|---|---|---|---|---|
-| deepseek-flash | DeepSeek API | `lead`, `builder`, `verifier`, `scout` | 2,208 | 496,138,214 | $3.3010 | 591 min (9 h 51 m) |
+| DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) | DeepSeek API | `lead`, `builder`, `verifier`, `scout` | 2,208 | 496,138,214 | $3.3010 | 591 min (9 h 51 m) |
 | **Total** | | | **2,208** | **496,138,214** | **$3.3010** | **591 min (9 h 51 m)** |
 
 Stage release milestones from git & `RELEASES.md` (OpenCode sessions span stages continuously,
@@ -286,7 +286,7 @@ so spend is reported per seat above rather than split artificially by stage):
 How these were measured:
 
 - **DeepSeek seats not in `usage.json`:** `harness usage` reads only Claude Code and Codex
-  session logs, and every seat runs OpenCode (`deepseek-flash`), so `usage.json` does not
+  session logs, and every seat runs OpenCode (`DeepSeek-V4.1-Flash-1214`, API ID `deepseek-flash`), so `usage.json` does not
   capture these seats. All figures above come directly from OpenCode's local SQLite database
   (`~/.local/share/opencode/opencode.db`) matched to room `342a4024-2e77-46cd-a2f6-e8aee9211cde`.
 - **Room trace & delivery window:** `room.json` (SHA-256 `b4181c79c94c5c2d27000be87bdb7b06db321bfafc765b9f95cac500b25b68fe`,
@@ -299,6 +299,7 @@ How these were measured:
   builder↔verifier 61/68, scout↔verifier 10/4).
 - **Hardware:** no local model was used; all seats ran hosted DeepSeek API calls.
 - **Most expensive seat:** `builder` ($1.7132 / 51.9% of total spend; 875 steps, 310.9M tokens).
+- **Combined spend note:** **$3.3010** is the OpenCode-logged spend for the submitted Run 2 (`hunters-exposure-run2`) alone; an earlier exploratory Run 1 (`hunters-exposure-run`, retired and not submitted) logged **$2.8501**, for **$6.1511** combined across both runs.
 
 ## 9. What the factory cannot do (known weaknesses)
 

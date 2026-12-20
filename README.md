@@ -6,7 +6,7 @@
 **Submitted run:** Run 2 — Band room `hunters-exposure-run2` (`342a4024-2e77-46cd-a2f6-e8aee9211cde`)
 
 A reusable four-seat software factory (`lead`, `builder`, `verifier`, `scout`) running in
-Band Desktop on OpenCode + `deepseek-flash`. All four stages (`stage-1/` through `stage-4/`)
+Band Desktop on OpenCode + `DeepSeek-V4.1-Flash-1214` (API ID: `deepseek-flash`). All four stages (`stage-1/` through `stage-4/`)
 were built, verified, repaired, and tagged solely by the four Band seats inside the room.
 
 > **Post-run documentation note:** `README.md` and `FACTORY.md` were updated after the
@@ -22,9 +22,11 @@ were built, verified, repaired, and tagged solely by the four Band seats inside 
 | 3 | `1ac9a2c` (released `eac3ce7`) | `stage-3` | PASS — claims stage 3 | 15,547 req × 3 runs, 0 errors, max normal 0.393 s | `world_3` candidate 0 errors (0.146–0.173 s); beats verifier S3 baseline on 4/4 seeds |
 | 4 | `203ff9c` (released `54e7de0`) | `stage-4` | PASS — claims stage 4 | 15,653 req × 4 runs, 0 errors, max normal 0.426 s (0.328 s fresh) | `world_4` candidate seed 1: 0 errors (0.317 s); beats verifier S4 baseline on 4/4 seeds |
 
-- **Total OpenCode spend (estimated):** **$3.30** (`$3.300958` catalog estimate across 2,208 `deepseek-flash` steps and 496.1M total tokens, 98.6% cache-read).
+- **Total OpenCode spend (estimated):** **$3.30** (`$3.300958` catalog estimate across 2,208 `DeepSeek-V4.1-Flash-1214` (API ID: `deepseek-flash`) steps and 496.1M total tokens, 98.6% cache-read).
 - **Room trace (`room.json`):** 14.7 MB unmodified Band full-session export, **8,801 messages**, reciprocal `@handle` collaboration across five seat pairs, three real verifier-rejected candidates repaired by `builder` (`5b1882d` → `493479b`, `01339a7`/`f2975d8` → `ed924cf`, `e02c63c` → `203ff9c`).
 - **Offline gates:** `python -m harness check --track exposure` PASS (`ok — gates 1, 2 and the mandate part of gate 4 pass`), `mandate_check.py` PASS (4 files, 0 problems), `credential_scan.py` PASS (35 files, 0 problems).
+
+> **Combined spend note:** **$3.3010** is the OpenCode-logged cost for the submitted Run 2 (`hunters-exposure-run2`) alone; an earlier exploratory Run 1 (`hunters-exposure-run`, retired and not submitted) logged **$2.8501**, for **$6.1511** combined across both runs.
 
 ## Factory iteration (Run 1 → Run 2)
 
