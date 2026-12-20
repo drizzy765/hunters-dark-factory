@@ -57,6 +57,19 @@ def error_text(code, message):
                       separators=(",", ":"), ensure_ascii=False)
 
 
+def decode_zlib_b64_strict(text):
+    raw_b64 = text.encode("ascii")
+    raw = base64.b64decode(raw_b64, validate=True)
+    if base64.b64encode(raw) != raw_b64:
+        raise ValueError("non-canonical base64")
+    dobj = zlib.decompressobj()
+    payload = dobj.decompress(raw)
+    payload += dobj.flush()
+    if not dobj.eof or dobj.unused_data or dobj.unconsumed_tail:
+        raise ValueError("trailing or truncated zlib stream")
+    return payload
+
+
 def dumps(obj):
     return json.dumps(obj, separators=(",", ":"), check_circular=False)
 
@@ -438,6 +451,7 @@ class Service:
         self.cache_lock = threading.RLock()
         self.summary_cache = None
         self.export_cache = None
+        self.read_cache = {}
         self.highest_day = 0
         self.conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -827,10 +841,12 @@ class Service:
         self.pkg_plan_cache = {}
         self.summary_cache = None
         self.export_cache = None
+        self.read_cache = {}
         self.via_current_cache = {}
         self.hist_rows_cache = {}
         self.hist_summary_cache = {}
         self.known_rows_cache = {}
+        self.hist_state_cache = {}
         self.current_rows_cache = None
         self.cutoff_cache = {}
         self.frag_clean = not bool(state["scans"] or state["idempotency"])
@@ -1036,10 +1052,12 @@ class Service:
         self.current_rows_cache = None
         self.hist_rows_cache = {}
         self.known_rows_cache = {}
+        self.hist_state_cache = {}
 
     def _invalidate_read_caches(self):
         self._invalidate_summary_caches()
         self._invalidate_rows_caches()
+        self.read_cache = {}
 
     def _rel_ref(self, eco, pkg, ver):
         ri = self.release_index[(eco, pkg, parse_version_key(eco, ver))]
@@ -1321,6 +1339,18 @@ class Service:
             name, params = route
             if not self.permitted(name, caller):
                 return 403, error_text("forbidden", "forbidden")
+            if name in read_routes:
+                ck = (caller, target)
+                with self.cache_lock:
+                    cached = self.read_cache.get(ck)
+                    if cached is not None:
+                        return 200, cached
+                    res = self.handle_route(name, params, caller, query, headers, read_body)
+                    if res[0] == 200:
+                        if len(self.read_cache) > 256:
+                            self.read_cache.clear()
+                        self.read_cache[ck] = res[1]
+                    return res
             return self.handle_route(name, params, caller, query, headers, read_body)
         except ValidationError as exc:
             return 422, dumps({"error": {"code": "validation_failed", "message": str(exc)}})
@@ -1547,8 +1577,7 @@ class Service:
                 raise ValidationError("invalid export document")
             if doc["encoding"] == "zlib+b64" and fmt in (EXPORT_FORMAT_STAGE2, EXPORT_FORMAT_STAGE3, EXPORT_FORMAT_STAGE4):
                 try:
-                    payload_bytes = zlib.decompress(
-                        base64.b64decode(data.encode("ascii"), validate=True))
+                    payload_bytes = decode_zlib_b64_strict(data)
                     if hashlib.blake2b(payload_bytes, digest_size=16).hexdigest() != checksum:
                         raise ValidationError("invalid export checksum")
                     payload = json.loads(payload_bytes.decode("utf-8"),
@@ -1765,6 +1794,10 @@ class Service:
                     resp = "@R|P|%d" % day
                 elif typ == "g":
                     _, caller, kid, path, bh16, status, resp = item
+                    try:
+                        decode_zlib_b64_strict(resp)
+                    except Exception:
+                        raise ValidationError("invalid idempotency record")
                 else:
                     raise ValidationError("invalid idempotency record")
                 if (caller, kid) in idem_keys:
@@ -2062,8 +2095,8 @@ class Service:
             if not isinstance(item["path"], str) or not isinstance(bz, str) or not isinstance(rz, str):
                 raise ValidationError("invalid idempotency record")
             try:
-                body_canon = zlib.decompress(base64.b64decode(bz.encode("ascii"), validate=True)).decode("utf-8")
-                response = zlib.decompress(base64.b64decode(rz.encode("ascii"), validate=True)).decode("utf-8")
+                body_canon = decode_zlib_b64_strict(bz).decode("utf-8")
+                response = decode_zlib_b64_strict(rz).decode("utf-8")
             except Exception:
                 raise ValidationError("invalid idempotency record")
             if type(item["status"]) is not int or not (100 <= item["status"] <= 599):
@@ -2612,8 +2645,8 @@ class Service:
                 if not isinstance(item["path"], str) or not isinstance(bz, str) or not isinstance(rz, str):
                     raise ValidationError("invalid idempotency record")
                 try:
-                    body_canon = zlib.decompress(base64.b64decode(bz.encode("ascii"), validate=True)).decode("utf-8")
-                    zlib.decompress(base64.b64decode(rz.encode("ascii"), validate=True)).decode("utf-8")
+                    body_canon = decode_zlib_b64_strict(bz).decode("utf-8")
+                    decode_zlib_b64_strict(rz).decode("utf-8")
                 except Exception:
                     raise ValidationError("invalid idempotency record")
                 if type(item["status"]) is not int or not (100 <= item["status"] <= 599):
@@ -2838,6 +2871,10 @@ class Service:
                     resp = "@R|P|%d" % day
                 elif typ == "g":
                     _, caller, kid, path, bh16, status, resp = item
+                    try:
+                        decode_zlib_b64_strict(resp)
+                    except Exception:
+                        raise ValidationError("invalid idempotency record")
                 else:
                     raise ValidationError("invalid idempotency record")
                 if (caller, kid) in idem_keys:
@@ -3176,8 +3213,8 @@ class Service:
                 if not isinstance(item["path"], str) or not isinstance(bz, str) or not isinstance(rz, str):
                     raise ValidationError("invalid idempotency record")
                 try:
-                    body_canon = zlib.decompress(base64.b64decode(bz.encode("ascii"), validate=True)).decode("utf-8")
-                    zlib.decompress(base64.b64decode(rz.encode("ascii"), validate=True))
+                    body_canon = decode_zlib_b64_strict(bz).decode("utf-8")
+                    decode_zlib_b64_strict(rz)
                 except Exception:
                     raise ValidationError("invalid idempotency record")
                 if type(item["status"]) is not int or not (100 <= item["status"] <= 599):
@@ -3537,6 +3574,10 @@ class Service:
                     _, caller, kid, path, bh16, status, resp = item
                     if type(status) is not int or not (100 <= status <= 599):
                         raise ValidationError("invalid idempotency status")
+                    try:
+                        decode_zlib_b64_strict(resp)
+                    except Exception:
+                        raise ValidationError("invalid idempotency record")
                 else:
                     raise ValidationError("invalid idempotency record")
                 if not isinstance(kid, str) or not isinstance(bh16, str):
@@ -3785,6 +3826,8 @@ class Service:
         if repeat is not None:
             return repeat
         c = self.conn
+        self._read_state_changed = True
+        self._invalidate_deployment_reads = None
         c.execute("BEGIN IMMEDIATE")
         try:
             repeat = self.idem_lookup(caller, key, path, body_canon)
@@ -3834,7 +3877,16 @@ class Service:
                 self.set_highest_day(day_accepted)
             c.execute("COMMIT")
             self.export_cache = None
-            self._invalidate_summary_caches()
+            if self._read_state_changed:
+                self._invalidate_summary_caches()
+                self.read_cache = {}
+            else:
+                did_inv = self._invalidate_deployment_reads
+                if did_inv is not None:
+                    prefix = "/deployments/" + did_inv
+                    self.read_cache = {
+                        k: v for k, v in self.read_cache.items()
+                        if not (k[1] == prefix or k[1].startswith(prefix + "?"))}
             return status, text
         except Exception:
             c.execute("ROLLBACK")
@@ -4472,6 +4524,7 @@ class Service:
                 vk = parse_version_key(eco, ver)
                 if vk not in self.pkg_release_keys.get((eco, pname), ()):
                     raise ApiError(409, "unknown_release", "package version not released")
+            highest_before = self.highest_day
             is_late = day < self.highest_day
             old_pkgs = self.dep_pkgs.get(deployment_id, {})
             didx = self.dep_index[deployment_id]
@@ -4503,20 +4556,25 @@ class Service:
                 self.scan_str.append(dumps(self._scan_delta_row(row, prev)))
                 self._scan_prev_refs[didx] = refs
             new_cur = self.dep_pkgs.get(deployment_id, {})
-            if new_cur != old_pkgs:
+            pkgs_changed = new_cur != old_pkgs
+            if pkgs_changed:
                 self.conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?",
                                   (deployment_id,))
                 self.conn.executemany(
                     "INSERT INTO deployment_packages(deployment_id, ecosystem, package, version) VALUES(?, ?, ?, ?)",
                     [(deployment_id, eco, pname, ver)
                      for (eco, pname), ver in new_cur.items()])
+                self.via_current_cache.pop(deployment_id, None)
             max_day = lst[-1][0]
             self.dep_last_scan[deployment_id] = max_day
             self.conn.execute(
                 "UPDATE deployments SET last_scan_day=? WHERE deployment_id=?",
                 (max_day, deployment_id))
-            self.via_current_cache.pop(deployment_id, None)
-            self._invalidate_rows_caches()
+            if is_late or pkgs_changed:
+                self._invalidate_rows_caches()
+            elif day == highest_before:
+                self._read_state_changed = False
+                self._invalidate_deployment_reads = deployment_id
             info = self.dep_info[deployment_id]
             if is_late:
                 return (200, {"deployment": self.deployment_record(deployment_id)},
@@ -4681,9 +4739,15 @@ class Service:
                     pmap = self.dep_pkgs.get(did, {})
                     vm = self._current_via_for(did)
                 else:
-                    pmap, _last = self._dep_packages_at(did, as_of, cutoff)
-                    vm = self._compute_via_map(pmap)
-                st = (pmap, vm)
+                    sck = (did, as_of, cutoff)
+                    st = self.hist_state_cache.get(sck)
+                    if st is None:
+                        pmap, _last = self._dep_packages_at(did, as_of, cutoff)
+                        vm = self._compute_via_map(pmap)
+                        st = (pmap, vm)
+                        self.hist_state_cache[sck] = st
+                if as_of is None:
+                    st = (pmap, vm)
                 state_cache[did] = st
             pmap, vm = st
             pkey = (eco, pkg)
