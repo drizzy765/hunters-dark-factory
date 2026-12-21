@@ -38,6 +38,13 @@ stage, then launched a fresh Band room (`hunters-exposure-run2`) with empty memo
 single generic factory upgrade lifted Stage 2 from `0/100` to `48.7/100`, eliminated all
 > 1 s timeouts on Stages 3 and 4, and caught three real defects before release.
 
+## Run integrity & transparency
+
+- **`usage.json` and OpenCode spend:** No seat appears in `usage.json` because `harness usage` reads Claude Code and Codex logs only (an unrelated pre-run Dec 17 session, `7d6b767b-c503-4e3f-a6b0-ac17340fc85d`, was excluded via `--exclude`). All four seats ran on OpenCode (`DeepSeek-V4.1-Flash-1214`, API ID: `deepseek-flash`), with measured spend of **$3.3010** across 39 sessions / 2,208 steps / 496.1M tokens documented in `FACTORY.md §8`.
+- **Two host-reboot resumption messages in `room.json`:** After the initial dispatch (`2026-12-19T14:47:36Z`), two human messages appear in `room.json` following host/runtime restarts — `2026-12-19T18:47:55Z` (`"...Your runtime restarted — please finish and post your Stage 1 receipt for 5b1882d"`) and `2026-12-19T22:12:43Z` (`"...Your runtime restarted — please proceed with lead's Stage 3 Trap Brief request"`). Both were restart resumption prompts only, with no task steering, code hints, or design input.
+- **Git commit authorship vs. room trace:** Every commit is authored by the host machine's git identity (`drizzy765` / `Agoro Oluwatimilehin`) because the four OpenCode seats executed git commands on the shared host checkout. Seat provenance traces directly into `room.json`, where `builder`, `verifier`, and `lead` cite exact commit hashes alongside full receipts (e.g., `203ff9c` appears in 102 room messages).
+- **Delivery time vs. active model time:** Measured per the guide's rule (first seat message `2026-12-19T15:06:44Z` to last seat message `2026-12-20T06:47:32Z`), total delivery span is **15 h 41 m**. Active OpenCode wall-clock window was **9 h 51 m** (591 min; cumulative seat step-time **8 h 37 m**).
+
 ## Repository layout
 
 | Path | What it is |
@@ -48,6 +55,7 @@ single generic factory upgrade lifted Stage 2 from `0/100` to `48.7/100`, elimin
 | `mandates/` | Four generic seat mandates (`lead.md`, `builder.md`, `verifier.md`, `scout.md`); 0 Exposure vocabulary |
 | `stage-1/` … `stage-4/` | Complete, self-contained Dockerized services (`app.py`, `Dockerfile`, `RUN.md`) authored solely by the Band seats |
 | `room.json` | Unmodified full-session Band export for `hunters-exposure-run2` (added after the run) |
+| `usage.json` | Output of `python -m harness usage` (0 Claude/Codex seat sessions; all four seats ran OpenCode, see `FACTORY.md §8`) |
 | `tools/` | Generic factory helpers (`mandate_check.py`, `credential_scan.py`, `receipts.py`, `run_stage.py`, `sparring.py`, `oracle.py`) |
 | `docs/` | Factory blueprints, changes log, and deliverable outlines |
 | `SUBMISSION_CHECKLIST.md` | Ordered pre-flight, run, and submission checklist |

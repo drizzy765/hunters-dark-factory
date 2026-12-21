@@ -204,6 +204,12 @@ folder, and are not service code. Contracts are in `tools/README.md`.
     533,056 / 404,536 / 1,290,268 / 512,852), Stage 3 (1,383,910 / 3,385,565 / 2,944,790 /
     2,938,105 vs 1,476,850 / 3,541,030 / 3,077,490 / 3,086,210), and Stage 4 (1,457,255 /
     3,291,860 / 2,923,175 / 2,821,305 vs 1,517,145 / 3,429,995 / 3,001,240 / 3,070,240).
+  - **Official `held.quarter_score` arithmetic on verifier seed pairs:** Applying the
+    official `held.quarter_score` formula to the verifier's four local `quarter_bench`
+    seed pairs above yields **Stage 2 ≈ 47.0**, **Stage 3 ≈ 5.0**, and **Stage 4 ≈ 4.7**
+    (weighted 1/2/3/4 across stages ≈ **17.4 / 100**), because Stages 3 and 4 beat the
+    starting policy by ~4–6% on those local seeds. The `world_1` (46.4) and `world_2`
+    (48.7) proxy figures apply to Stages 1–2 only; held-out judge quarters remain unknown.
 
 ## 7. How bad work is caught and recovered
 

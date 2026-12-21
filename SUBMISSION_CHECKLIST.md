@@ -6,7 +6,7 @@ coordinator's final report. Everything below is either before the clock starts, 
 operator's post-run export/verification work. Local git only until you push the result
 yourself.
 
-**Deadline: Mon 21 Dec 2026 17:00 UTC (6:00 PM WAT).**
+**Deadline: Tue 22 Dec 2026 17:00 UTC (6:00 PM WAT) — extended 24 hours by Starfield Labs on 21 Dec 2026.**
 
 ---
 
